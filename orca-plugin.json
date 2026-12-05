@@ -1,0 +1,78 @@
+{
+  "$schema": "https://raw.githubusercontent.com/stablyai/orca/main/docs/schemas/plugins/orca-plugin.v2.schema.json",
+  "manifestVersion": 2,
+  "id": "planner",
+  "name": "Planner",
+  "version": "0.1.0",
+  "description": "Read your Microsoft Planner tasks in the Orca sidebar via Microsoft Graph (Phase 1: read-only). Delegated Entra sign-in with PKCE; tokens are stored encrypted in plugin secrets.",
+  "license": "MIT",
+  "author": {
+    "name": "Rafa Damasceno",
+    "url": "https://github.com/rafadamasceno"
+  },
+  "repository": "https://github.com/rafadamasceno/orca-planner",
+  "engines": {
+    "orca": ">=1.4.248"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "planner",
+        "title": "Planner",
+        "icon": "layers",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ],
+    "settings": [
+      {
+        "key": "clientId",
+        "title": "Application (client) ID",
+        "description": "Do registro de app no Entra (cliente público, permissão delegada Tasks.Read). A tela Conectar do painel preenche.",
+        "type": "string",
+        "maxLength": 64,
+        "placeholder": "00000000-0000-0000-0000-000000000000"
+      },
+      {
+        "key": "tenantId",
+        "title": "Directory (tenant) ID",
+        "description": "O GUID do tenant. Use o ID, não o domínio.",
+        "type": "string",
+        "maxLength": 64,
+        "placeholder": "00000000-0000-0000-0000-000000000000"
+      },
+      {
+        "key": "refreshMinutes",
+        "title": "Atualizar a cada (minutos)",
+        "description": "O Planner não avisa mudanças; o plugin relê enquanto o painel estiver em uso.",
+        "type": "integer",
+        "default": 10,
+        "minimum": 5,
+        "maximum": 120
+      },
+      {
+        "key": "redirectPort",
+        "title": "Porta do login",
+        "description": "Porta em localhost para o retorno do login. Se trocar, troque também o redirect URI no registro do app.",
+        "type": "integer",
+        "default": 43120,
+        "minimum": 1024,
+        "maximum": 65535
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "storage:own"
+    },
+    {
+      "kind": "secrets:own"
+    },
+    {
+      "kind": "settings:own"
+    }
+  ]
+}
