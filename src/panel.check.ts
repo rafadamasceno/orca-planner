@@ -10,12 +10,18 @@ export default defineCheck({
     storage: {
       snapshot: {
         status: 'ready',
-        fetchedAt: 1_700_000_000_000,
+        fetchedAt: Date.now() - 2 * 60_000,
         tenantId: '22222222-3333-4444-5555-666666666666',
-        plans: [{ id: 'p1', title: 'Platform Team - Tasks', container: 'group', mine: 2, shown: true }],
+        plans: [
+          { id: 'p1', title: 'Platform Team', container: 'group', mine: 3, shown: true },
+          { id: 'p2', title: 'Weekly Sync', container: 'roster', mine: 2, shown: true }
+        ],
         tasks: [
-          { id: 't1', title: 'Exemplo: renovar certificado', planId: 'p1', bucketName: 'Fazendo', percentComplete: 50, priority: 3, dueDateTime: '2026-12-03T00:00:00Z', createdDateTime: null },
-          { id: 't2', title: 'Exemplo: revisar balanceador', planId: 'p1', bucketName: 'A fazer', percentComplete: 0, priority: 5, dueDateTime: null, createdDateTime: null }
+          { id: 't1', title: 'Renovar certificado TLS da API', planId: 'p1', bucketName: 'Fazendo', percentComplete: 50, priority: 1, dueDateTime: '2026-12-03T00:00:00Z', createdDateTime: null },
+          { id: 't2', title: 'Revisar regras do balanceador', planId: 'p1', bucketName: 'Fazendo', percentComplete: 50, priority: 3, dueDateTime: '2026-12-18T00:00:00Z', createdDateTime: null },
+          { id: 't3', title: 'Documentar runbook de rollback', planId: 'p1', bucketName: 'A fazer', percentComplete: 0, priority: 5, dueDateTime: null, createdDateTime: null },
+          { id: 't4', title: 'Validar métricas de latência pós-release', planId: 'p2', bucketName: 'Ações da reunião', percentComplete: 50, priority: 3, dueDateTime: '2026-12-15T00:00:00Z', createdDateTime: null },
+          { id: 't5', title: 'Compartilhar resumo da sprint', planId: 'p2', bucketName: 'Ações da reunião', percentComplete: 0, priority: 5, dueDateTime: null, createdDateTime: null }
         ]
       }
     }

@@ -2,6 +2,8 @@
 
 [English (en-US)](#en-us) · [Português (pt-BR)](#pt-br)
 
+![Orca Planner — Microsoft Planner tasks in the Orca sidebar](./images/cover.png)
+
 <a id="en-us"></a>
 
 Your Microsoft Planner tasks in the [Orca](https://orca.dev) sidebar, powered by Microsoft Graph.

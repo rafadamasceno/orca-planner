@@ -11,6 +11,31 @@
     "url": "https://github.com/rafadamasceno"
   },
   "repository": "https://github.com/rafadamasceno/orca-planner",
+  "icon": "images/icon.png",
+  "cover": {
+    "path": "images/cover.png",
+    "alt": "Orca Planner sidebar plugin preview showing Microsoft Planner tasks grouped by plan with OAuth 2.0 PKCE read-only architecture."
+  },
+  "screenshots": [
+    {
+      "path": "images/screenshot-board-dark.png",
+      "alt": "My Tasks sidebar panel in dark theme showing group and roster Planner plans with buckets, priorities, and due dates.",
+      "caption": "My Tasks grouped by plan (group & roster)",
+      "theme": "dark"
+    },
+    {
+      "path": "images/screenshot-board-light.png",
+      "alt": "My Tasks sidebar panel in light theme showing group and roster Planner plans with buckets, priorities, and due dates.",
+      "caption": "My Tasks grouped by plan (light theme)",
+      "theme": "light"
+    },
+    {
+      "path": "images/screenshot-connect-dark.png",
+      "alt": "Connect to Planner setup screen in dark theme showing local loopback redirect URI and read-only Keychain notice.",
+      "caption": "Delegated Entra sign-in with PKCE and local loopback",
+      "theme": "dark"
+    }
+  ],
   "engines": {
     "orca": ">=1.4.248"
   },
