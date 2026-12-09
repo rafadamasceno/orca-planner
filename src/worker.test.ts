@@ -1,7 +1,7 @@
 // Roda activate(orca) de src/worker.ts sobre um host simulado, com fetch falso (nada vai à rede).
 import { createHash } from 'node:crypto'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
-import { buildSnapshot, type WorkerDeps } from './worker'
+import { buildSnapshot, parseTaskDetails, type WorkerDeps } from './worker'
 import * as main from './worker'
 import { createAuth, PlannerError } from './auth'
 import { createGraph, parseRetryAfterSeconds } from './graph'
@@ -11,27 +11,86 @@ const PLANS = [
   { id: 'p2', title: 'Daily', container: { type: 'roster' } }
 ]
 const TASKS = [
-  { id: 't1', title: 'Renovar certificado', planId: 'p1', bucketId: 'b1', percentComplete: 50, priority: 3, dueDateTime: '2026-12-03T00:00:00Z' },
+  { id: 't1', title: 'Renovar certificado', planId: 'p1', bucketId: 'b1', percentComplete: 50, priority: 3, dueDateTime: '2026-12-03T00:00:00Z', hasDescription: true, checklistItemCount: 3, activeChecklistItemCount: 1 },
   { id: 't2', title: 'Review load balancer config', planId: 'p1', bucketId: 'b2', percentComplete: 0, priority: 5, dueDateTime: null },
   { id: 't3', title: 'Card órfão', planId: 'p9', bucketId: 'bx', percentComplete: 100, priority: 9 }
 ]
-const BUCKETS = { p1: [{ id: 'b1', name: 'Fazendo' }, { id: 'b2', name: 'A fazer' }] }
+const BUCKETS = {
+  p1: [
+    { id: 'b1', name: 'Fazendo' },
+    { id: 'b2', name: 'A fazer' }
+  ],
+  p2: [{ id: 'b3', name: 'Backlog' }]
+}
+const PLAN_TASKS = {
+  p1: [
+    { ...TASKS[0], assignments: { me: { '@odata.type': '#microsoft.graph.plannerAssignment' } } },
+    { ...TASKS[1], assignments: { me: { '@odata.type': '#microsoft.graph.plannerAssignment' } } },
+    {
+      id: 't4',
+      title: 'Card de colega',
+      planId: 'p1',
+      bucketId: 'b1',
+      percentComplete: 0,
+      priority: 5,
+      assignments: { '@odata.type': '#microsoft.graph.plannerAssignments', colleague: { orderHint: ' !' }, bogus: null }
+    }
+  ],
+  p2: [
+    {
+      id: 't5',
+      title: 'Card sem responsável',
+      planId: 'p2',
+      bucketId: 'b3',
+      percentComplete: 0,
+      priority: 5,
+      assignments: {}
+    }
+  ]
+}
 
-test('buildSnapshot junta buckets, conta cards por plano e respeita planos ocultos', () => {
+test('buildSnapshot junta buckets, mescla cards dos planos, conta atribuições e respeita planos ocultos', () => {
   const s = buildSnapshot({ plans: PLANS, tasks: TASKS, buckets: BUCKETS, hidden: ['p2'], tenantId: 'tid', now: 1000 })
   assert.equal(s.status, 'ready')
-  assert.equal(s.tasks.find((t) => t.id === 't1')?.bucketName, 'Fazendo')
+  const t1 = s.tasks.find((t) => t.id === 't1')
+  const t2 = s.tasks.find((t) => t.id === 't2')
+  assert.equal(t1?.bucketName, 'Fazendo')
+  assert.equal(t1?.hasDescription, true)
+  assert.equal(t1?.checklistItemCount, 3)
+  assert.equal(t1?.activeChecklistItemCount, 1)
+  assert.equal(t1?.assignedToMe, true)
+  assert.equal(t1?.assigneeCount, 1)
+  assert.equal(t2?.hasDescription, false)
+  assert.equal(t2?.checklistItemCount, 0)
+  assert.equal(t2?.activeChecklistItemCount, 0)
   assert.deepEqual(
-    s.plans.map((p) => [p.id, p.mine, p.shown, p.container]),
+    s.plans.map((p) => [p.id, p.mine, p.total, p.shown, p.container]),
     [
-      ['p1', 2, true, 'group'],
-      ['p9', 1, true, 'desconhecido'],
-      ['p2', 0, false, 'roster']
+      ['p1', 2, 2, true, 'group'],
+      ['p9', 1, 1, true, 'desconhecido'],
+      ['p2', 0, 0, false, 'roster']
+    ]
+  )
+
+  const merged = buildSnapshot({ plans: PLANS, tasks: TASKS, planTasks: PLAN_TASKS, buckets: BUCKETS, hidden: [], tenantId: 'tid', now: 2000 })
+  assert.equal(merged.tasks.length, 5)
+  assert.equal(merged.tasks.find((t) => t.id === 't4')?.assignedToMe, false)
+  assert.equal(merged.tasks.find((t) => t.id === 't4')?.assigneeCount, 1)
+  assert.equal(merged.tasks.find((t) => t.id === 't5')?.assignedToMe, false)
+  assert.equal(merged.tasks.find((t) => t.id === 't5')?.assigneeCount, 0)
+  assert.equal(merged.tasks.find((t) => t.id === 't5')?.bucketName, 'Backlog')
+  assert.equal(merged.tasks.find((t) => t.id === 't3')?.assignedToMe, true)
+  assert.deepEqual(
+    merged.plans.map((p) => [p.id, p.mine, p.total]),
+    [
+      ['p1', 2, 3],
+      ['p9', 1, 1],
+      ['p2', 0, 1]
     ]
   )
 })
 
-function fakeGraphFetch(calls: string[]): typeof fetch {
+function fakeGraphFetch(calls: string[], planTasks: Record<string, any[]> = PLAN_TASKS): typeof fetch {
   return (async (url: any, init: any) => {
     const u = String(url)
     calls.push(`${init?.method ?? 'GET'} ${u.replace('https://graph.microsoft.com/v1.0', '')}`)
@@ -40,6 +99,8 @@ function fakeGraphFetch(calls: string[]): typeof fetch {
     if (u.endsWith('/me/planner/plans')) return json({ value: PLANS })
     if (u.endsWith('/me/planner/tasks')) return json({ value: TASKS.slice(0, 2), '@odata.nextLink': 'https://graph.microsoft.com/v1.0/me/planner/tasks?page=2' })
     if (u.endsWith('/me/planner/tasks?page=2')) return json({ value: TASKS.slice(2) })
+    const mt = u.match(/plans\/([^/]+)\/tasks$/)
+    if (mt) return json({ value: planTasks[mt[1]] ?? [] })
     const m = u.match(/plans\/([^/]+)\/buckets$/)
     if (m) return json({ value: (BUCKETS as any)[m[1]] ?? [] })
     return new Response('{}', { status: 404 })
@@ -71,13 +132,18 @@ test('lê planos, cards paginados e buckets só com GET', async () => {
   const worker = await mountWorker({ default: (orca: any) => main.default(orca, { auth, graph, now: () => 5 }), deactivate: main.deactivate } as any, { host })
   const s: any = await worker.request('planner.get', { refresh: true })
   assert.equal(s.status, 'ready')
-  assert.equal(s.tasks.length, 3)
+  assert.equal(s.tasks.length, 5)
   assert.ok(calls.every((c) => c.startsWith('GET ')))
+  assert.ok(calls.includes('GET /planner/plans/p1/tasks'))
+  assert.ok(calls.includes('GET /planner/plans/p2/tasks'))
   assert.ok(calls.includes('GET /planner/plans/p1/buckets'))
-  // Ocultar um plano persiste em storage.
+  assert.ok(calls.includes('GET /planner/plans/p2/buckets'))
+  // Ocultar um plano persiste em storage e não dispara releitura.
+  const callsBeforeHide = calls.length
   const after: any = await worker.request('plans.set', { id: 'p1', shown: false })
   assert.equal(after.plans.find((p: any) => p.id === 'p1').shown, false)
   assert.deepEqual(host.data().storage.hiddenPlans, ['p1'])
+  assert.equal(calls.length, callsBeforeHide)
   await worker.deactivate()
 })
 
@@ -531,7 +597,7 @@ test('worker tolera falha ao ler buckets de um plano sem perder os cards', async
 
   const s: any = await worker.request('planner.get', { refresh: true })
   assert.equal(s.status, 'ready')
-  assert.equal(s.tasks.length, 3)
+  assert.equal(s.tasks.length, 5)
   assert.equal(s.tasks.find((t: any) => t.id === 't1')?.bucketName, '')
   await worker.deactivate()
 })
@@ -563,5 +629,155 @@ test('worker limpa cache e tokens em auth.disconnect', async () => {
   assert.equal(host.data().storage.snapshot, undefined)
   assert.equal(s.status, 'needs-setup')
   assert.equal(s.tasks.length, 0)
+  await worker.deactivate()
+})
+
+test('parseTaskDetails normaliza descrição, ordena checklist por orderHint e tolera nulos', () => {
+  const parsed = parseTaskDetails(
+    't1',
+    {
+      description: '  Checar certificado e DNS  ',
+      checklist: {
+        '@odata.type': '#microsoft.graph.plannerChecklistItems',
+        c2: { title: 'Segundo item', isChecked: false, orderHint: '858500' },
+        c1: { title: 'Primeiro item', isChecked: true, orderHint: '858400' },
+        c3: { title: 'Terceiro item', isChecked: false, orderHint: '858500!' },
+        invalido: null
+      }
+    },
+    1234
+  )
+  assert.equal(parsed.taskId, 't1')
+  assert.equal(parsed.description, 'Checar certificado e DNS')
+  assert.equal(parsed.fetchedAt, 1234)
+  assert.deepEqual(
+    parsed.checklist.map((c) => [c.id, c.title, c.isChecked]),
+    [
+      ['c1', 'Primeiro item', true],
+      ['c2', 'Segundo item', false],
+      ['c3', 'Terceiro item', false]
+    ]
+  )
+
+  const emptyDetails = parseTaskDetails('t2', { description: null, checklist: null }, 5678)
+  assert.equal(emptyDetails.description, '')
+  assert.deepEqual(emptyDetails.checklist, [])
+})
+
+test('worker lê detalhes via GET, cacheia só em memória e limpa cache em refresh e disconnect', async () => {
+  const calls: string[] = []
+  let detailHits = 0
+  const baseFetch = fakeGraphFetch(calls)
+  const fetchImpl: typeof fetch = (async (url: any, init: any) => {
+    const u = String(url)
+    if (u.includes('/planner/tasks/')) {
+      assert.ok(!init?.method || init.method === 'GET', 'detalhes na fase 1 só fazem GET')
+      calls.push(`${init?.method ?? 'GET'} ${u.replace('https://graph.microsoft.com/v1.0', '')}`)
+      detailHits++
+      return new Response(
+        JSON.stringify({
+          description: `Descrição versão ${detailHits}`,
+          checklist: {
+            b: { title: 'Validar rollback', isChecked: false, orderHint: '8586' },
+            a: { title: 'Gerar CSR', isChecked: true, orderHint: '8585' }
+          }
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      )
+    }
+    return baseFetch(url, init)
+  }) as any
+
+  let connected = true
+  const auth = stubAuth({
+    getAccessToken: async () => {
+      if (!connected) throw new PlannerError('needs-setup', 'Desconectado.')
+      return 'token-falso'
+    },
+    disconnect: async () => {
+      connected = false
+    }
+  })
+  const graph = createGraph({ auth, fetchImpl })
+  const host = mockHost({ settings: { tenantId: 't' } })
+  const worker = await mountWorker({ default: (orca: any) => main.default(orca, { auth, graph, now: () => 900 }), deactivate: main.deactivate } as any, { host })
+
+  await assert.rejects(() => worker.request('task.details', { id: '   ' }), /inválido/i)
+
+  const d1: any = await worker.request('task.details', { id: 'task/1' })
+  assert.equal(d1.description, 'Descrição versão 1')
+  assert.deepEqual(
+    d1.checklist.map((i: any) => i.title),
+    ['Gerar CSR', 'Validar rollback']
+  )
+  assert.equal(detailHits, 1)
+  assert.ok(calls.includes('GET /planner/tasks/task%2F1/details'))
+  assert.equal(Object.keys(host.data().storage).length, 0)
+
+  const d2: any = await worker.request('task.details', { id: 'task/1' })
+  assert.equal(d2.description, 'Descrição versão 1')
+  assert.equal(detailHits, 1)
+
+  const d3: any = await worker.request('task.details', { id: 'task/1', refresh: true })
+  assert.equal(d3.description, 'Descrição versão 2')
+  assert.equal(detailHits, 2)
+  assert.equal(Object.keys(host.data().storage).length, 0)
+
+  await worker.request('planner.get', { refresh: true })
+  const d4: any = await worker.request('task.details', { id: 'task/1' })
+  assert.equal(d4.description, 'Descrição versão 3')
+  assert.equal(detailHits, 3)
+
+  await worker.request('auth.disconnect')
+  connected = true
+  const d5: any = await worker.request('task.details', { id: 'task/1' })
+  assert.equal(d5.description, 'Descrição versão 4')
+  assert.equal(detailHits, 4)
+
+  assert.ok(calls.every((c) => c.startsWith('GET ')))
+  await worker.deactivate()
+})
+
+test('worker pula planos ocultos, tolera falha de tasks de um plano e recarrega ao reexibir plano', async () => {
+  const calls: string[] = []
+  let failP1Tasks = true
+  const baseFetch = fakeGraphFetch(calls)
+  const fetchImpl: typeof fetch = (async (url: any, init: any) => {
+    const u = String(url)
+    if (failP1Tasks && u.includes('/plans/p1/tasks')) {
+      calls.push(`${init?.method ?? 'GET'} /planner/plans/p1/tasks`)
+      return new Response(JSON.stringify({ error: { message: 'erro temporário' } }), {
+        status: 500,
+        headers: { 'content-type': 'application/json' }
+      })
+    }
+    return baseFetch(url, init)
+  }) as any
+
+  const auth = stubAuth()
+  const graph = createGraph({ auth, fetchImpl })
+  const host = mockHost({ settings: { tenantId: 't' }, storage: { hiddenPlans: ['p2'] } })
+  const worker = await mountWorker({ default: (orca: any) => main.default(orca, { auth, graph, now: () => 50 }), deactivate: main.deactivate } as any, { host })
+
+  const s1: any = await worker.request('planner.get', { refresh: true })
+  assert.equal(s1.status, 'ready')
+  assert.equal(s1.tasks.length, 3)
+  assert.ok(calls.includes('GET /planner/plans/p1/tasks'))
+  assert.equal(calls.includes('GET /planner/plans/p2/tasks'), false)
+
+  failP1Tasks = false
+  const postsBefore = worker.posts.length
+  const toggled: any = await worker.request('plans.set', { id: 'p2', shown: true })
+  assert.equal(toggled.plans.find((p: any) => p.id === 'p2').shown, true)
+  assert.deepEqual(host.data().storage.hiddenPlans, [])
+
+  for (let i = 0; i < 50 && worker.posts.length < postsBefore + 2; i++) {
+    await new Promise((r) => setTimeout(r, 0))
+  }
+  const reloaded: any = await worker.request('planner.get', {})
+  assert.equal(reloaded.tasks.length, 5)
+  assert.ok(calls.includes('GET /planner/plans/p2/tasks'))
+  assert.ok(reloaded.tasks.some((t: any) => t.id === 't5' && t.assignedToMe === false && t.assigneeCount === 0))
+  assert.ok(calls.every((c) => c.startsWith('GET ')))
   await worker.deactivate()
 })

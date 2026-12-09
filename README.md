@@ -8,8 +8,8 @@
 
 Your Microsoft Planner tasks in the [Orca](https://orca.dev) sidebar, powered by Microsoft Graph.
 
-> **Status: Active Development — Phase 1 (Read-Only) Live-Validated**
-> Phase 1 is verified end-to-end against a live Microsoft Entra app registration and Microsoft Graph tenant (delegated `Tasks.Read`, PKCE `S256`, OS keyring token storage, `group` and `roster` plans, buckets, and Planner web links), alongside zero-network automated tests (`25/25` passing) and Orca visual checks (`fresh` and `cached`).
+> **Status: Active Development — Phase 1 (Read-Only) Live-Validated & Published (`v0.1.1`)**
+> Phase 1 is verified end-to-end against a live Microsoft Entra app registration and Microsoft Graph tenant (delegated `Tasks.Read`, PKCE `S256`, OS keyring token storage, `group` and `roster` plans, buckets, and Planner web links), alongside zero-network automated tests (`31/31` passing) and Orca visual checks (`fresh` and `cached`).
 
 ---
 
@@ -19,9 +19,9 @@ Microsoft Planner is not a native task source in Orca, and reimplementing the en
 
 `orca-planner` takes a deliberately focused approach:
 
-- **"My Tasks" view:** lists tasks assigned to the signed-in user (`/me/planner/tasks`), grouped by plan with bucket, status, priority, and due date.
-- **Focused filtering:** shows open tasks by default, lets you toggle individual plans on/off, and surfaces `roster` plans (Loop / meeting action items) cleanly.
-- **Fast jump to source:** clicking any task opens its plan directly in Planner web.
+- **"My Tasks" view:** loads tasks from visible plans (`/planner/plans/{id}/tasks`) alongside `/me/planner/tasks`, grouped by plan with bucket, status, priority, due date, and checklist progress.
+- **Focused filtering:** shows your assigned and unassigned tasks (such as personal plans and team backlog) by default, lets you switch to team tasks, search by title/bucket/plan, filter by status or priority, toggle individual plans on/off, and surface `roster` plans (Loop / meeting action items) cleanly.
+- **On-demand details & fast jump:** inspect a card's read-only description and checklist (`/planner/tasks/{id}/details`) inside Orca or jump straight to its plan in Planner web.
 - **Strict read-only Phase 1:** requests only `Tasks.Read` and sends only `GET` requests — nothing modifies your Planner data yet.
 
 ---
@@ -34,7 +34,7 @@ Panel (src/panel.tsx — zero network)
    ▼
 Trusted Worker (src/worker.ts — Node.js)
    ├── src/auth.ts   ──►  login.microsoftonline.com  (OAuth 2.0 + PKCE S256, local loopback)
-   ├── src/graph.ts  ──►  graph.microsoft.com/v1.0   (/me/planner/plans, /me/planner/tasks, /buckets)
+   ├── src/graph.ts  ──►  graph.microsoft.com/v1.0   (/me/planner/plans, /me/planner/tasks, /plans/{id}/tasks, /buckets, /details)
    ├── secrets:own   ──►  encrypted OAuth tokens (OS keyring, in-memory fallback)
    └── storage:own   ──►  local snapshot cache + hidden plan preferences
 ```
@@ -115,7 +115,7 @@ orca plugin open local.planner --panel planner
 
 | Phase | Scope | Status |
 |---|---|---|
-| **1. Read-Only** | Delegated Entra PKCE login, `Tasks.Read` + `GET`-only Graph client, "My Tasks" sidebar panel, plan toggles, `roster` plan support, local cache & offline/429 fallback, offline unit/visual tests | **Live-validated** — verified end-to-end against Entra & Graph (hardening & resilience tests next) |
+| **1. Read-Only** | Delegated Entra PKCE login, `Tasks.Read` + `GET`-only Graph client, "My Tasks" sidebar panel, search/filters & on-demand read-only details, plan toggles, `roster` plan support, local cache & offline/429 fallback, offline unit/visual tests | **Live-validated & published (`v0.1.1`)** — verified end-to-end against Entra & Graph |
 | **2. Editing** | Upgrade to `Tasks.ReadWrite`; update progress, bucket, title, due date, and checklist using ETag (`If-Match`) optimistic concurrency with explicit `409 Conflict` and `412 Precondition Failed` recovery | Planned |
 | **3. Agents & CLI** | Agnostic local CLI (`planner list`, `planner show`); strict isolation from privileged agents; mandatory human-in-the-loop approval before any write action | Planned |
 
@@ -139,8 +139,8 @@ orca plugin open local.planner --panel planner
 
 Suas tarefas do Microsoft Planner na barra lateral do [Orca](https://orca.dev), via Microsoft Graph.
 
-> **Status: Desenvolvimento ativo — Fase 1 (Somente leitura) validada ao vivo**
-> A Fase 1 está validada ponta a ponta com um registro de app real no Microsoft Entra e no Microsoft Graph (`Tasks.Read` delegado, PKCE `S256`, tokens cifrados no chaveiro do SO, planos `group` e `roster`, buckets e abertura no Planner web), além de testes automatizados sem rede (`25/25` passando) e checagens visuais no Orca (`fresh` e `cached`).
+> **Status: Desenvolvimento ativo — Fase 1 (Somente leitura) validada ao vivo e publicada (`v0.1.1`)**
+> A Fase 1 está validada ponta a ponta com um registro de app real no Microsoft Entra e no Microsoft Graph (`Tasks.Read` delegado, PKCE `S256`, tokens cifrados no chaveiro do SO, planos `group` e `roster`, buckets e abertura no Planner web), além de testes automatizados sem rede (`31/31` passando) e checagens visuais no Orca (`fresh` e `cached`).
 
 ### Problema e escopo
 
@@ -148,9 +148,9 @@ O Microsoft Planner não é uma fonte nativa de tarefas no Orca, e reimplementar
 
 O `orca-planner` adota um recorte intencionalmente enxuto:
 
-- **Visão "Meus cards":** lista as tarefas atribuídas ao usuário autenticado (`/me/planner/tasks`), agrupadas por plano com bucket, status, prioridade e prazo.
-- **Filtros objetivos:** exibe tarefas em aberto por padrão, permite ativar/ocultar planos individualmente e trata planos `roster` (itens de ação de reuniões / Loop) de forma limpa.
-- **Acesso rápido à origem:** clicar em qualquer tarefa abre o respectivo plano diretamente no Planner web.
+- **Visão "Meus cards":** lê as tarefas dos planos visíveis (`/planner/plans/{id}/tasks`) junto com `/me/planner/tasks`, agrupadas por plano com bucket, status, prioridade, prazo e progresso do checklist.
+- **Filtros objetivos:** exibe por padrão seus cards e os cards sem responsável (como planos pessoais e backlog), permite alternar para os cards da equipe, buscar por título/bucket/plano, filtrar por status ou prioridade, ativar/ocultar planos individualmente e trata planos `roster` (itens de ação de reuniões / Loop) de forma limpa.
+- **Detalhes sob demanda e acesso rápido:** inspecione descrição e checklist somente leitura (`/planner/tasks/{id}/details`) dentro do Orca ou abra o respectivo plano diretamente no Planner web.
 - **Fase 1 estritamente somente leitura:** solicita apenas `Tasks.Read` e envia apenas requisições `GET` — nada altera seus dados no Planner nesta fase.
 
 ### Arquitetura e modelo de segurança
@@ -161,7 +161,7 @@ Painel (src/panel.tsx — zero rede)
    ▼
 Trusted Worker (src/worker.ts — Node.js)
    ├── src/auth.ts   ──►  login.microsoftonline.com  (OAuth 2.0 + PKCE S256, loopback local)
-   ├── src/graph.ts  ──►  graph.microsoft.com/v1.0   (/me/planner/plans, /me/planner/tasks, /buckets)
+   ├── src/graph.ts  ──►  graph.microsoft.com/v1.0   (/me/planner/plans, /me/planner/tasks, /plans/{id}/tasks, /buckets, /details)
    ├── secrets:own   ──►  tokens OAuth cifrados (chaveiro do SO, fallback em memória)
    └── storage:own   ──►  cache local do último snapshot + preferências de planos ocultos
 ```
@@ -234,7 +234,7 @@ orca plugin open local.planner --panel planner
 
 | Fase | Escopo | Status |
 |---|---|---|
-| **1. Somente leitura** | Login delegado no Entra com PKCE, cliente Graph `Tasks.Read` + apenas `GET`, painel lateral "Meus cards", alternância de planos, suporte a planos `roster`, cache local e fallback offline/429, testes unitários e visuais sem rede | **Validada ao vivo** — verificada ponta a ponta no Entra e no Graph (hardening e testes de resiliência a seguir) |
+| **1. Somente leitura** | Login delegado no Entra com PKCE, cliente Graph `Tasks.Read` + apenas `GET`, painel lateral "Meus cards", busca/filtros e detalhes sob demanda, alternância de planos, suporte a planos `roster`, cache local e fallback offline/429, testes unitários e visuais sem rede | **Validada ao vivo e publicada (`v0.1.1`)** — verificada ponta a ponta no Entra e no Graph |
 | **2. Edição** | Evolução para `Tasks.ReadWrite`; atualizar progresso, bucket, título, prazo e checklist usando concorrência otimista via ETag (`If-Match`) com tratamento explícito de `409 Conflict` e `412 Precondition Failed` | Planejada |
 | **3. Agentes e CLI** | CLI local agnóstica (`planner list`, `planner show`); isolamento estrito de agentes privilegiados; aprovação humana obrigatória antes de qualquer ação de escrita | Planejada |
 

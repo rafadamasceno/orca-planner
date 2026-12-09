@@ -11,6 +11,8 @@ export interface PlanInfo {
   container: string
   /** Quantos cards atribuídos a você estão neste plano. */
   mine: number
+  /** Total de cards carregados neste plano (seus, sem responsável e da equipe). */
+  total?: number
   /** Se o plano aparece no painel. */
   shown: boolean
 }
@@ -27,6 +29,25 @@ export interface TaskInfo {
   /** ISO 8601, ou null. */
   dueDateTime: string | null
   createdDateTime: string | null
+  hasDescription?: boolean
+  checklistItemCount?: number
+  activeChecklistItemCount?: number
+  assignedToMe?: boolean
+  assigneeCount?: number
+}
+
+export interface ChecklistItem {
+  id: string
+  title: string
+  isChecked: boolean
+  orderHint: string
+}
+
+export interface TaskDetails {
+  taskId: string
+  description: string
+  checklist: ChecklistItem[]
+  fetchedAt: number
 }
 
 export interface Snapshot {
@@ -63,6 +84,8 @@ declare module 'orca' {
     'auth.status': { output: LoginStatus }
     /** Deletes tokens stored locally. Does not revoke consent in Entra. */
     'auth.disconnect': { output: Snapshot }
+    /** Lê descrição e checklist de um card sob demanda (somente leitura). */
+    'task.details': { input: { id: string; refresh?: boolean }; output: TaskDetails }
   }
   interface PluginPanelEvents {
     /** Enviado a cada retrato novo e quando o login termina. */

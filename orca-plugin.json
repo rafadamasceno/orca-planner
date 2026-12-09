@@ -3,7 +3,7 @@
   "manifestVersion": 2,
   "id": "planner",
   "name": "Planner",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Read your Microsoft Planner tasks in the Orca sidebar via Microsoft Graph (Phase 1: read-only). Delegated Entra sign-in with PKCE; tokens are stored encrypted in plugin secrets.",
   "license": "MIT",
   "author": {

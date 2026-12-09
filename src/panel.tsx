@@ -3,14 +3,17 @@
 import {
   atom,
   Badge,
+  Box,
   Button,
   Callout,
+  Checkbox,
   Code,
   Collapsible,
   EmptyState,
   Heading,
   IconButton,
   Input,
+  KeyValue,
   List,
   ListItem,
   plugin,
@@ -18,15 +21,18 @@ import {
   RelativeTime,
   Row,
   Select,
+  Separator,
   set,
   shell,
+  Skeleton,
   Spinner,
   Stack,
   Switch,
   Text,
+  update,
   type PanelContext
 } from 'orca'
-import type { AuthInfo, PlanInfo, Snapshot, TaskInfo } from './protocol'
+import type { AuthInfo, PlanInfo, Snapshot, TaskDetails, TaskInfo } from './protocol'
 
 const snap = atom<Snapshot | null>(null)
 const info = atom<AuthInfo | null>(null)
@@ -37,6 +43,11 @@ const pendingUrl = atom<string | null>(null)
 const clientIdDraft = atom('clientIdDraft', '', { persist: 'plugin' })
 const tenantDraft = atom('tenantDraft', '', { persist: 'plugin' })
 const filter = atom('filter', 'open', { persist: 'plugin' })
+const priorityFilter = atom('priorityFilter', 'all', { persist: 'plugin' })
+const assigneeFilter = atom('assigneeFilter', 'mine-or-unassigned', { persist: 'plugin' })
+const query = atom('')
+const selectedTaskId = atom<string | null>(null)
+const detailsById = atom<Record<string, { loading: boolean; data?: TaskDetails; error?: string }>>({})
 
 const PLANNER_WEB = 'https://planner.cloud.microsoft/webui/plan'
 
@@ -49,6 +60,75 @@ export function statusLabel(pct: number): string {
 }
 
 const PRIORITY: Record<number, string> = { 1: 'Urgente', 3: 'Importante' }
+
+export function priorityLabel(priority: number): string {
+  if (priority === 1) return 'Urgente'
+  if (priority === 3) return 'Importante'
+  if (priority === 9) return 'Baixa'
+  return 'Média'
+}
+
+export function checklistProgress(task: TaskInfo): { done: number; total: number } | null {
+  const total = Number(task.checklistItemCount ?? 0)
+  if (!Number.isFinite(total) || total <= 0) return null
+  const active = Math.max(0, Number(task.activeChecklistItemCount ?? 0) || 0)
+  const done = Math.max(0, Math.min(total, total - active))
+  return { done, total }
+}
+
+export function normalizeSearch(text: string): string {
+  return text
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .trim()
+}
+
+export function isAssignedToMe(task: TaskInfo): boolean {
+  return task.assignedToMe !== false
+}
+
+export function isUnassigned(task: TaskInfo): boolean {
+  return task.assigneeCount === 0
+}
+
+export function assigneeLabel(task: TaskInfo): string {
+  if (isAssignedToMe(task)) {
+    return (task.assigneeCount ?? 1) > 1 ? `Você e +${(task.assigneeCount ?? 1) - 1}` : 'Você'
+  }
+  if (isUnassigned(task)) return 'Sem responsável'
+  return (task.assigneeCount ?? 1) > 1 ? `Equipe (${task.assigneeCount} pessoas)` : 'Outro membro'
+}
+
+export function filterTasks(
+  tasks: TaskInfo[],
+  plansById: Map<string, PlanInfo>,
+  opts: { filter: string; priority: string; assignee?: string; query: string; now?: number }
+): TaskInfo[] {
+  const q = normalizeSearch(opts.query)
+  const assignee = opts.assignee ?? 'all'
+  return tasks.filter((t) => {
+    if (opts.filter === 'open' && t.percentComplete >= 100) return false
+    if (opts.filter === 'in-progress' && !(t.percentComplete > 0 && t.percentComplete < 100)) return false
+    if (opts.filter === 'overdue' && !(t.percentComplete < 100 && Boolean(dueLabel(t.dueDateTime, opts.now)?.overdue))) return false
+    if (opts.priority === 'urgent' && t.priority !== 1) return false
+    if (opts.priority === 'important' && t.priority > 3) return false
+    if (assignee === 'mine' && !isAssignedToMe(t)) return false
+    if (assignee === 'unassigned' && !isUnassigned(t)) return false
+    if (assignee === 'mine-or-unassigned' && !isAssignedToMe(t) && !isUnassigned(t)) return false
+    if (q) {
+      const planTitle = plansById.get(t.planId)?.title ?? ''
+      if (
+        !normalizeSearch(t.title).includes(q) &&
+        !normalizeSearch(t.bucketName).includes(q) &&
+        !normalizeSearch(planTitle).includes(q)
+      ) {
+        return false
+      }
+    }
+    return true
+  })
+}
 
 export function dueLabel(iso: string | null, now = Date.now()): { text: string; overdue: boolean } | null {
   if (!iso) return null
@@ -77,12 +157,55 @@ async function loadSnapshot(refresh = false): Promise<void> {
   set(busy, true)
   try {
     set(snap, await plugin.request('planner.get', { refresh }, { timeoutMs: 120_000 }))
+    if (refresh) set(detailsById, {})
     set(problem, null)
   } catch (e: any) {
     set(problem, e.message)
   } finally {
     set(busy, false)
   }
+}
+
+async function loadTaskDetails(id: string, refresh = false): Promise<void> {
+  update(detailsById, (cur) => ({
+    ...cur,
+    [id]: { loading: true, ...(cur[id]?.data ? { data: cur[id].data } : {}) }
+  }))
+  try {
+    const data = await plugin.request('task.details', { id, refresh }, { timeoutMs: 30_000 })
+    update(detailsById, (cur) => ({
+      ...cur,
+      [id]: { loading: false, data }
+    }))
+  } catch (e: any) {
+    update(detailsById, (cur) => ({
+      ...cur,
+      [id]: {
+        loading: false,
+        ...(cur[id]?.data ? { data: cur[id].data } : {}),
+        error: e?.message ?? 'Erro ao ler detalhes.'
+      }
+    }))
+  }
+}
+
+function openTask(id: string): void {
+  set(selectedTaskId, id)
+  const entry = read(detailsById)[id]
+  if (!entry?.data && !entry?.loading) {
+    void loadTaskDetails(id)
+  }
+}
+
+function closeTask(): void {
+  set(selectedTaskId, null)
+}
+
+function resetFilters(): void {
+  set(query, '')
+  set(filter, 'open')
+  set(priorityFilter, 'all')
+  set(assigneeFilter, 'mine-or-unassigned')
 }
 
 async function connect(): Promise<void> {
@@ -115,6 +238,9 @@ async function disconnect(): Promise<void> {
   set(snap, await plugin.request('auth.disconnect'))
   set(pendingUrl, null)
   set(loginMsg, null)
+  set(selectedTaskId, null)
+  set(detailsById, {})
+  set(query, '')
   await refreshInfo()
 }
 
@@ -177,72 +303,256 @@ function Setup({ s }: { s: Snapshot | null }) {
   )
 }
 
-function TaskItem({ t, tenantId }: { t: TaskInfo; tenantId: string | null }) {
+function TaskItem({ t }: { t: TaskInfo }) {
   const due = dueLabel(t.dueDateTime)
-  const parts = [t.bucketName, statusLabel(t.percentComplete), PRIORITY[t.priority], due ? `prazo ${due.text}` : null].filter(Boolean)
+  const checklist = checklistProgress(t)
+  const parts = [
+    t.bucketName,
+    statusLabel(t.percentComplete),
+    isUnassigned(t) ? 'sem responsável' : !isAssignedToMe(t) ? 'equipe' : null,
+    PRIORITY[t.priority],
+    due ? `prazo ${due.text}` : null,
+    checklist ? `checklist ${checklist.done}/${checklist.total}` : null
+  ].filter(Boolean)
   const icon = t.percentComplete >= 100 ? 'check' : due?.overdue ? 'warning' : t.percentComplete > 0 ? 'play' : 'flag'
-  return <ListItem title={t.title} description={parts.join(' · ')} icon={icon} onPress={() => void shell.openExternal(planUrl(t.planId, tenantId))} />
+  return <ListItem title={t.title} description={parts.join(' · ')} icon={icon} onPress={() => openTask(t.id)} />
 }
 
-function PlanGroup({ p, tasks, tenantId }: { p: PlanInfo; tasks: TaskInfo[]; tenantId: string | null }) {
+function PlanGroup({ p, tasks }: { p: PlanInfo; tasks: TaskInfo[] }) {
   const late = tasks.filter((t) => t.percentComplete < 100 && dueLabel(t.dueDateTime)?.overdue).length
   return (
     <Collapsible title={`${p.title} (${tasks.length})`} description={late ? `${late} atrasado(s)` : undefined} defaultOpen>
       <List label={p.title}>
         {sortTasks(tasks).map((t) => (
-          <TaskItem t={t} tenantId={tenantId} />
+          <TaskItem key={t.id} t={t} />
         ))}
       </List>
     </Collapsible>
   )
 }
 
+function TaskDetail({
+  task,
+  plan,
+  tenantId
+}: {
+  task: TaskInfo
+  plan: PlanInfo | undefined
+  tenantId: string | null
+}) {
+  const detailState = read(detailsById)[task.id]
+  const data = detailState?.data
+  const due = dueLabel(task.dueDateTime)
+  const statusTone = task.percentComplete >= 100 ? 'success' : task.percentComplete > 0 ? 'accent' : 'neutral'
+  const priorityTone = task.priority === 1 ? 'danger' : task.priority === 3 ? 'warning' : 'neutral'
+
+  const kvItems: { label: string; value: string; tone?: 'neutral' | 'accent' | 'success' | 'warning' | 'danger' }[] = [
+    { label: 'Plano', value: plan?.title ?? '(plano não listado)' },
+    { label: 'Bucket', value: task.bucketName || '(sem bucket)' },
+    { label: 'Responsável', value: assigneeLabel(task) },
+    { label: 'Status', value: statusLabel(task.percentComplete), tone: statusTone },
+    { label: 'Prioridade', value: priorityLabel(task.priority), tone: priorityTone }
+  ]
+  if (due) {
+    kvItems.push({
+      label: 'Prazo',
+      value: due.overdue && task.percentComplete < 100 ? `${due.text} (atrasada)` : due.text,
+      tone: due.overdue && task.percentComplete < 100 ? 'danger' : 'neutral'
+    })
+  }
+
+  const totalChecklist = data ? data.checklist.length : task.checklistItemCount ?? 0
+  const doneChecklist = data ? data.checklist.filter((c) => c.isChecked).length : checklistProgress(task)?.done ?? 0
+
+  return (
+    <Stack gap="md">
+      <Row justify="between" align="center" gap="xs">
+        <Button variant="ghost" size="sm" onPress={closeTask}>
+          ← Voltar
+        </Button>
+        <Row gap="xs">
+          <IconButton
+            icon="refresh"
+            label="Atualizar detalhes"
+            disabled={Boolean(detailState?.loading)}
+            onPress={() => void loadTaskDetails(task.id, true)}
+          />
+          <Button
+            variant="outline"
+            size="sm"
+            icon="open-external"
+            onPress={() => void shell.openExternal(planUrl(task.planId, tenantId))}
+          >
+            Abrir no Planner
+          </Button>
+        </Row>
+      </Row>
+      <Heading level={2}>{task.title}</Heading>
+      <KeyValue label="Resumo do card" items={kvItems} />
+      <Separator />
+      {detailState?.loading && !data ? <Skeleton shape="text" lines={3} label="Carregando detalhes do card" /> : null}
+      {detailState?.error ? (
+        <Stack gap="sm">
+          <Callout tone="warning" title="Não deu para carregar os detalhes">
+            {detailState.error}
+          </Callout>
+          <Row>
+            <Button size="sm" variant="outline" icon="refresh" onPress={() => void loadTaskDetails(task.id, true)}>
+              Tentar de novo
+            </Button>
+          </Row>
+        </Stack>
+      ) : null}
+      {data ? (
+        <Stack gap="md">
+          <Stack gap="xs">
+            <Heading level={3}>Descrição</Heading>
+            {data.description ? (
+              <Box padding="sm" border radius="md" background="muted">
+                <Text size="sm">{data.description}</Text>
+              </Box>
+            ) : (
+              <Text size="sm" muted>
+                Sem descrição.
+              </Text>
+            )}
+          </Stack>
+          <Stack gap="xs">
+            <Row justify="between" align="center">
+              <Heading level={3}>Checklist</Heading>
+              {totalChecklist > 0 ? (
+                <Badge tone={doneChecklist === totalChecklist ? 'success' : 'neutral'}>{`${doneChecklist}/${totalChecklist}`}</Badge>
+              ) : null}
+            </Row>
+            {data.checklist.length > 0 ? (
+              <Stack gap="xs">
+                {data.checklist.map((item) => (
+                  <Checkbox key={item.id} label={item.title} checked={item.isChecked} disabled />
+                ))}
+              </Stack>
+            ) : (
+              <Text size="sm" muted>
+                Nenhum item de checklist.
+              </Text>
+            )}
+          </Stack>
+        </Stack>
+      ) : null}
+      <Text size="xs" muted>
+        Somente leitura (Fase 1). Para editar, abra no Planner.
+      </Text>
+    </Stack>
+  )
+}
+
 function Board({ s }: { s: Snapshot }) {
   const f = read(filter)
+  const pf = read(priorityFilter)
+  const af = read(assigneeFilter)
+  const q = read(query)
+  const hasFilters = q.trim() !== '' || f !== 'open' || pf !== 'all' || af !== 'mine-or-unassigned'
+  const plansById = new Map(s.plans.map((p) => [p.id, p]))
   const shownPlans = s.plans.filter((p) => p.shown)
-  const visible = s.tasks.filter((t) => (f === 'open' ? t.percentComplete < 100 : true))
+  const visible = filterTasks(s.tasks, plansById, { filter: f, priority: pf, assignee: af, query: q })
   const groups = shownPlans.map((p) => ({ p, tasks: visible.filter((t) => t.planId === p.id) })).filter((g) => g.tasks.length > 0)
   const total = groups.reduce((n, g) => n + g.tasks.length, 0)
+  const headingTitle = af === 'all' ? 'Todos os cards' : af === 'unassigned' ? 'Sem responsável' : 'Meus cards'
   return (
     <Stack gap="md">
       <Row justify="between">
-        <Heading>Meus cards</Heading>
+        <Heading>{headingTitle}</Heading>
         <Row gap="xs">
           <Badge tone="accent">{String(total)}</Badge>
           <IconButton icon="refresh" label="Atualizar agora" disabled={read(busy)} onPress={() => loadSnapshot(true)} />
         </Row>
       </Row>
       {s.status !== 'ready' ? <Callout tone="warning">{`Mostrando a cópia local. ${s.message ?? ''}`}</Callout> : null}
-      <Row justify="between">
+      <Input
+        label="Buscar cards"
+        labelHidden
+        type="search"
+        placeholder="Buscar por título, bucket ou plano..."
+        value={q}
+        onChange={(v) => set(query, v)}
+      />
+      <Row gap="xs" wrap>
         <Select
-          label="Filtro"
+          label="Responsável"
+          labelHidden
+          value={af}
+          options={[
+            { value: 'mine-or-unassigned', label: 'Meus e sem responsável' },
+            { value: 'mine', label: 'Só meus' },
+            { value: 'unassigned', label: 'Sem responsável' },
+            { value: 'all', label: 'Todos do plano' }
+          ]}
+          onChange={(v) => set(assigneeFilter, v)}
+        />
+        <Select
+          label="Status"
           labelHidden
           value={f}
           options={[
             { value: 'open', label: 'Abertos' },
+            { value: 'in-progress', label: 'Em andamento' },
+            { value: 'overdue', label: 'Atrasados' },
             { value: 'all', label: 'Todos, com concluídos' }
           ]}
           onChange={(v) => set(filter, v)}
         />
-        {s.fetchedAt ? (
-          <Text size="xs" muted>
-            lido <RelativeTime at={s.fetchedAt} />
-          </Text>
-        ) : null}
+        <Select
+          label="Prioridade"
+          labelHidden
+          value={pf}
+          options={[
+            { value: 'all', label: 'Qualquer prioridade' },
+            { value: 'important', label: 'Urgente e importante' },
+            { value: 'urgent', label: 'Só urgente' }
+          ]}
+          onChange={(v) => set(priorityFilter, v)}
+        />
       </Row>
-      {groups.length === 0 ? <EmptyState title="Nenhum card aqui" description="Nenhum card atribuído a você nos planos visíveis." icon="check" /> : null}
+      {hasFilters || s.fetchedAt ? (
+        <Row justify={hasFilters ? 'between' : 'end'} align="center">
+          {hasFilters ? (
+            <Button variant="ghost" size="xs" icon="close" onPress={resetFilters}>
+              Limpar filtros
+            </Button>
+          ) : null}
+          {s.fetchedAt ? (
+            <Text size="xs" muted>
+              lido <RelativeTime at={s.fetchedAt} />
+            </Text>
+          ) : null}
+        </Row>
+      ) : null}
+      {groups.length === 0 ? (
+        hasFilters ? (
+          <EmptyState title="Nenhum card encontrado" description="Nenhum card corresponde aos filtros atuais." icon="search">
+            <Button variant="outline" size="sm" onPress={resetFilters}>
+              Limpar filtros
+            </Button>
+          </EmptyState>
+        ) : (
+          <EmptyState title="Nenhum card aqui" description="Nenhum card nos planos visíveis." icon="check" />
+        )
+      ) : null}
       {groups.map((g) => (
-        <PlanGroup p={g.p} tasks={g.tasks} tenantId={s.tenantId} />
+        <PlanGroup key={g.p.id} p={g.p} tasks={g.tasks} />
       ))}
       <Collapsible title="Planos" description="Quais planos aparecem no painel">
         <Stack gap="xs">
-          {s.plans.map((p) => (
-            <Switch
-              label={`${p.title} · ${p.mine} seu(s)${p.container === 'roster' ? ' · roster' : ''}`}
-              checked={p.shown}
-              onChange={(v) => togglePlan(p.id, v)}
-            />
-          ))}
+          {s.plans.map((p) => {
+            const countLabel = p.total !== undefined && p.total !== p.mine ? `${p.mine} seu(s) / ${p.total} total` : `${p.mine} seu(s)`
+            return (
+              <Switch
+                key={p.id}
+                label={`${p.title} · ${countLabel}${p.container === 'roster' ? ' · roster' : ''}`}
+                checked={p.shown}
+                onChange={(v) => togglePlan(p.id, v)}
+              />
+            )
+          })}
         </Stack>
       </Collapsible>
       <Row justify="end">
@@ -257,7 +567,10 @@ function Board({ s }: { s: Snapshot }) {
 export default function Panel() {
   const s = read(snap)
   const err = read(problem)
+  const selectedId = read(selectedTaskId)
   if (!s) return <Spinner label="Lendo o Planner" />
+  const selectedTask = selectedId ? s.tasks.find((t) => t.id === selectedId) : undefined
+  const selectedPlan = selectedTask ? s.plans.find((p) => p.id === selectedTask.planId) : undefined
   return (
     <Stack gap="md">
       {err ? <Callout tone="danger">{err}</Callout> : null}
@@ -272,6 +585,8 @@ export default function Panel() {
             Tentar de novo
           </Button>
         </Stack>
+      ) : selectedTask ? (
+        <TaskDetail task={selectedTask} plan={selectedPlan} tenantId={s.tenantId} />
       ) : (
         <Board s={s} />
       )}

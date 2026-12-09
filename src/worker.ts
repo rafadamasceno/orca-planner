@@ -1,6 +1,7 @@
 // Worker do Planner (fase 1: só leitura). Orca o inicia no primeiro plugin.request do painel.
 //
-// Lê do Microsoft Graph os planos que você enxerga e os cards atribuídos a você, guarda um
+// Lê do Microsoft Graph os planos que você enxerga, os cards atribuídos a você e os cards dos
+// planos visíveis (para incluir cards sem responsável no plano Pessoal/backlog), guarda um
 // retrato em orca.storage (o painel abre na hora com a cópia local) e relê a cada N minutos
 // enquanto o worker estiver vivo. O Planner não avisa mudanças, então é consulta periódica.
 //
@@ -8,12 +9,13 @@
 import type { OrcaWorkerApi } from 'orca/worker'
 import { createAuth, PlannerError, type Auth } from './auth'
 import { createGraph, type Graph } from './graph'
-import type { PlanInfo, Snapshot, TaskInfo } from './protocol'
+import type { ChecklistItem, PlanInfo, Snapshot, TaskDetails, TaskInfo } from './protocol'
 
 const SNAPSHOT_KEY = 'snapshot'
 const HIDDEN_KEY = 'hiddenPlans'
 const RETRY_MS = 60_000
 const BLOCKED_RETRY_MS = 15 * 60_000
+const MAX_DETAILS_CACHE = 100
 
 export interface WorkerDeps {
   auth?: Pick<Auth, 'getAccessToken' | 'start' | 'status' | 'info' | 'disconnect' | 'onConnected' | 'close'>
@@ -33,10 +35,16 @@ const empty = (status: Snapshot['status'], message?: string, tenantId: string | 
   tasks: []
 })
 
+function countAssignments(assignments: unknown): number {
+  if (!assignments || typeof assignments !== 'object') return 0
+  return Object.entries(assignments).filter(([k, v]) => !k.startsWith('@odata.') && Boolean(v) && typeof v === 'object').length
+}
+
 /** Converte o que o Graph devolve no retrato que o painel usa. Puro, para testar. */
 export function buildSnapshot(input: {
   plans: any[]
   tasks: any[]
+  planTasks?: Record<string, any[]>
   buckets: Record<string, any[]>
   hidden: string[]
   tenantId: string | null
@@ -44,34 +52,84 @@ export function buildSnapshot(input: {
 }): Snapshot {
   const bucketName = new Map<string, string>()
   for (const list of Object.values(input.buckets)) for (const b of list) bucketName.set(b.id, String(b.name ?? ''))
-  const tasks: TaskInfo[] = input.tasks.map((t) => ({
-    id: String(t.id),
-    title: String(t.title ?? '(sem título)'),
-    planId: String(t.planId ?? ''),
-    bucketName: bucketName.get(t.bucketId) ?? '',
-    percentComplete: Number(t.percentComplete ?? 0),
-    priority: Number(t.priority ?? 5),
-    dueDateTime: t.dueDateTime ?? null,
-    createdDateTime: t.createdDateTime ?? null
-  }))
+  const mineIds = new Set(input.tasks.map((t) => String(t.id)))
+  const merged = new Map<string, any>()
+  for (const list of Object.values(input.planTasks ?? {})) {
+    for (const t of list) merged.set(String(t.id), t)
+  }
+  for (const t of input.tasks) {
+    const id = String(t.id)
+    if (!merged.has(id)) merged.set(id, t)
+  }
+  const tasks: TaskInfo[] = [...merged.values()].map((t) => {
+    const id = String(t.id)
+    const assignedToMe = mineIds.has(id)
+    const rawAssignees = countAssignments(t.assignments)
+    return {
+      id,
+      title: String(t.title ?? '(sem título)'),
+      planId: String(t.planId ?? ''),
+      bucketName: bucketName.get(t.bucketId) ?? '',
+      percentComplete: Number(t.percentComplete ?? 0),
+      priority: Number(t.priority ?? 5),
+      dueDateTime: t.dueDateTime ?? null,
+      createdDateTime: t.createdDateTime ?? null,
+      hasDescription: Boolean(t.hasDescription),
+      checklistItemCount: Number(t.checklistItemCount ?? 0),
+      activeChecklistItemCount: Number(t.activeChecklistItemCount ?? 0),
+      assignedToMe,
+      assigneeCount: assignedToMe ? Math.max(rawAssignees, 1) : rawAssignees
+    }
+  })
   const mine = new Map<string, number>()
-  for (const t of tasks) mine.set(t.planId, (mine.get(t.planId) ?? 0) + 1)
+  const total = new Map<string, number>()
+  for (const t of tasks) {
+    total.set(t.planId, (total.get(t.planId) ?? 0) + 1)
+    if (t.assignedToMe) mine.set(t.planId, (mine.get(t.planId) ?? 0) + 1)
+  }
   const known = new Map<string, PlanInfo>()
   for (const p of input.plans) {
-    known.set(p.id, {
-      id: String(p.id),
+    const id = String(p.id)
+    known.set(id, {
+      id,
       title: String(p.title ?? '(sem nome)'),
       container: String(p.container?.type ?? 'desconhecido'),
-      mine: mine.get(p.id) ?? 0,
-      shown: !input.hidden.includes(p.id)
+      mine: mine.get(id) ?? 0,
+      total: total.get(id) ?? 0,
+      shown: !input.hidden.includes(id)
     })
   }
-  // Card atribuído a você num plano que /me/planner/plans não listou: mostra mesmo assim.
-  for (const id of mine.keys()) {
-    if (!known.has(id)) known.set(id, { id, title: '(plano não listado)', container: 'desconhecido', mine: mine.get(id)!, shown: !input.hidden.includes(id) })
+  // Card num plano que /me/planner/plans não listou: mostra mesmo assim.
+  for (const id of total.keys()) {
+    if (!known.has(id)) {
+      known.set(id, {
+        id,
+        title: '(plano não listado)',
+        container: 'desconhecido',
+        mine: mine.get(id) ?? 0,
+        total: total.get(id)!,
+        shown: !input.hidden.includes(id)
+      })
+    }
   }
-  const plans = [...known.values()].sort((a, b) => b.mine - a.mine || a.title.localeCompare(b.title, 'pt-BR'))
+  const plans = [...known.values()].sort((a, b) => b.mine - a.mine || (b.total ?? 0) - (a.total ?? 0) || a.title.localeCompare(b.title, 'pt-BR'))
   return { status: 'ready', fetchedAt: input.now, tenantId: input.tenantId, plans, tasks }
+}
+
+/** Converte /planner/tasks/{id}/details em modelo de leitura, ordenando o checklist por orderHint. */
+export function parseTaskDetails(taskId: string, raw: any, now: number): TaskDetails {
+  const description = typeof raw?.description === 'string' ? raw.description.trim() : ''
+  const entries = raw?.checklist && typeof raw.checklist === 'object' ? Object.entries(raw.checklist) : []
+  const checklist: ChecklistItem[] = entries
+    .filter(([, item]) => Boolean(item) && typeof item === 'object')
+    .map(([id, item]: [string, any]) => ({
+      id: String(id),
+      title: String(item.title ?? '(sem título)'),
+      isChecked: Boolean(item.isChecked),
+      orderHint: typeof item.orderHint === 'string' ? item.orderHint : ''
+    }))
+    .sort((a, b) => (a.orderHint < b.orderHint ? -1 : a.orderHint > b.orderHint ? 1 : a.id.localeCompare(b.id)))
+  return { taskId, description, checklist, fetchedAt: now }
 }
 
 export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): void {
@@ -90,6 +148,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
   let snapshot: Snapshot | null = null
   let loading: Promise<Snapshot> | null = null
   let timer: ReturnType<typeof setTimeout> | null = null
+  const detailsCache = new Map<string, TaskDetails>()
 
   const hidden = async (): Promise<string[]> => {
     const v = await orca.storage.get(HIDDEN_KEY)
@@ -120,11 +179,28 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
 
   const fetchAll = async (): Promise<Snapshot> => {
     const tenantId = ((await orca.settings.get('tenantId')) as string) || null
+    const hiddenIds = await hidden()
     const [plans, tasks] = await Promise.all([graph.list('/me/planner/plans'), graph.list('/me/planner/tasks')])
-    const planIds = [...new Set(tasks.map((t: any) => String(t.planId)))]
+    const visiblePlanIds = [...new Set(plans.map((p: any) => String(p.id ?? '')).filter((id: string) => id && !hiddenIds.includes(id)))]
+    const planTasks: Record<string, any[]> = {}
+    // Sequencial de propósito: poucos planos, evita rate limit e traz cards sem responsável / da equipe.
+    for (const id of visiblePlanIds) {
+      try {
+        planTasks[id] = await graph.list(`/planner/plans/${encodeURIComponent(id)}/tasks`)
+      } catch (e: any) {
+        log(`tasks ${id}: ${e.message}`)
+      }
+    }
+    const bucketPlanIds = [
+      ...new Set([
+        ...tasks.map((t: any) => String(t.planId ?? '')),
+        ...Object.entries(planTasks)
+          .filter(([, list]) => list.length > 0)
+          .map(([id]) => id)
+      ])
+    ].filter((id) => id && !hiddenIds.includes(id))
     const buckets: Record<string, any[]> = {}
-    // Sequencial de propósito: poucos planos, e evita estourar o limite do Graph.
-    for (const id of planIds) {
+    for (const id of bucketPlanIds) {
       try {
         buckets[id] = await graph.list(`/planner/plans/${encodeURIComponent(id)}/buckets`)
       } catch (e: any) {
@@ -132,7 +208,9 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
         buckets[id] = []
       }
     }
-    return buildSnapshot({ plans, tasks, buckets, hidden: await hidden(), tenantId, now: now() })
+    const next = buildSnapshot({ plans, tasks, planTasks, buckets, hidden: hiddenIds, tenantId, now: now() })
+    detailsCache.clear()
+    return next
   }
 
   async function load(): Promise<Snapshot> {
@@ -187,14 +265,37 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
     'plans.set',
     wrap(async (input: any) => {
       const id = String(input?.id ?? '')
-      const list = (await hidden()).filter((h) => h !== id)
+      const prevHidden = await hidden()
+      const wasHidden = prevHidden.includes(id)
+      const list = prevHidden.filter((h) => h !== id)
       if (input?.shown === false) list.push(id)
       await orca.storage.set(HIDDEN_KEY, list)
       if (snapshot) {
         snapshot = { ...snapshot, plans: snapshot.plans.map((p) => (p.id === id ? { ...p, shown: input?.shown !== false } : p)) }
         await publish(snapshot)
+        if (input?.shown !== false && wasHidden) void load()
       }
       return snapshot ?? (await load())
+    })
+  )
+  orca.panels.handle(
+    'task.details',
+    wrap(async (input: any) => {
+      const id = String(input?.id ?? '').trim()
+      if (!id) throw new PlannerError('invalid', 'ID do card inválido.')
+      if (input?.refresh !== true) {
+        const cached = detailsCache.get(id)
+        if (cached) return cached
+      }
+      const raw = await graph.get(`/planner/tasks/${encodeURIComponent(id)}/details`)
+      const details = parseTaskDetails(id, raw, now())
+      if (detailsCache.has(id)) detailsCache.delete(id)
+      else if (detailsCache.size >= MAX_DETAILS_CACHE) {
+        const oldest = detailsCache.keys().next().value
+        if (oldest !== undefined) detailsCache.delete(oldest)
+      }
+      detailsCache.set(id, details)
+      return details
     })
   )
   orca.panels.handle('auth.info', wrap(async () => auth.info()))
@@ -205,6 +306,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
     wrap(async () => {
       await auth.disconnect()
       await orca.storage.delete(SNAPSHOT_KEY)
+      detailsCache.clear()
       snapshot = null
       return load()
     })
