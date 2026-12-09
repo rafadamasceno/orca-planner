@@ -13,7 +13,7 @@ Guidelines for coding agents working in this repository.
 
 | Phase | Scope | Status |
 |---|---|---|
-| **1. Read-Only** | Delegated Entra sign-in (PKCE), `Tasks.Read` + `offline_access`, `GET`-only Graph client, "My Tasks" sidebar panel, local cache, offline/429 fallback, `roster` plan support | In progress (WIP) |
+| **1. Read-Only** | Delegated Entra sign-in (PKCE), `Tasks.Read` + `offline_access`, `GET`-only Graph client, "My Tasks" sidebar panel, local cache, offline/429 fallback, `roster` plan support | Live-validated (hardening in progress) |
 | **2. Editing** | Upgrade scope to `Tasks.ReadWrite`; move buckets, update progress, title, due date, and checklist using ETag (`If-Match`) optimistic concurrency with explicit `409 Conflict` and `412 Precondition Failed` handling | Planned |
 | **3. Agents & CLI** | Agnostic local CLI (`planner list/show`); human-in-the-loop approval for any write operation; strict isolation from privileged agents | Planned |
 
