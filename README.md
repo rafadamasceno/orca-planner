@@ -7,7 +7,7 @@
 Your Microsoft Planner tasks in the [Orca](https://orca.dev) sidebar, powered by Microsoft Graph.
 
 > **Status: Active Development — Phase 1 (Read-Only) Live-Validated**
-> Phase 1 is verified end-to-end against a live Microsoft Entra app registration and Microsoft Graph tenant (delegated `Tasks.Read`, PKCE `S256`, OS keyring token storage, `group` and `roster` plans, buckets, and Planner web links), alongside zero-network automated tests (`10/10` passing) and Orca visual checks (`fresh` and `cached`).
+> Phase 1 is verified end-to-end against a live Microsoft Entra app registration and Microsoft Graph tenant (delegated `Tasks.Read`, PKCE `S256`, OS keyring token storage, `group` and `roster` plans, buckets, and Planner web links), alongside zero-network automated tests (`25/25` passing) and Orca visual checks (`fresh` and `cached`).
 
 ---
 
@@ -138,7 +138,7 @@ orca plugin open local.planner --panel planner
 Suas tarefas do Microsoft Planner na barra lateral do [Orca](https://orca.dev), via Microsoft Graph.
 
 > **Status: Desenvolvimento ativo — Fase 1 (Somente leitura) validada ao vivo**
-> A Fase 1 está validada ponta a ponta com um registro de app real no Microsoft Entra e no Microsoft Graph (`Tasks.Read` delegado, PKCE `S256`, tokens cifrados no chaveiro do SO, planos `group` e `roster`, buckets e abertura no Planner web), além de testes automatizados sem rede (`10/10` passando) e checagens visuais no Orca (`fresh` e `cached`).
+> A Fase 1 está validada ponta a ponta com um registro de app real no Microsoft Entra e no Microsoft Graph (`Tasks.Read` delegado, PKCE `S256`, tokens cifrados no chaveiro do SO, planos `group` e `roster`, buckets e abertura no Planner web), além de testes automatizados sem rede (`25/25` passando) e checagens visuais no Orca (`fresh` e `cached`).
 
 ### Problema e escopo
 

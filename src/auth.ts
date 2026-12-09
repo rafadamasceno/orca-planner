@@ -203,9 +203,14 @@ export function createAuth(deps: AuthDeps) {
       result = { status: 'failed', message: error === 'access_denied' ? 'Você recusou o login.' : `Login falhou: ${error}. ${desc}` }
       return { status: 200, close: true, html: page('Não conectado', `${result.message} Pode fechar esta aba.`) }
     }
+    const code = query.get('code')?.trim()
+    if (!code) {
+      result = { status: 'failed', message: 'Login falhou: resposta sem código de autorização.' }
+      return { status: 400, close: true, html: page('Não conectado', `${result.message} Volte ao Orca e tente de novo.`) }
+    }
     const { ok, body } = await post(endpoint(current.tenantId, 'token'), {
       grant_type: 'authorization_code',
-      code: query.get('code') ?? '',
+      code,
       redirect_uri: current.redirectUri,
       client_id: current.clientId,
       code_verifier: current.verifier,

@@ -1,9 +1,10 @@
 // Roda activate(orca) de src/worker.ts sobre um host simulado, com fetch falso (nada vai à rede).
+import { createHash } from 'node:crypto'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
-import { buildSnapshot } from './worker'
+import { buildSnapshot, type WorkerDeps } from './worker'
 import * as main from './worker'
-import { createAuth } from './auth'
-import { createGraph } from './graph'
+import { createAuth, PlannerError } from './auth'
+import { createGraph, parseRetryAfterSeconds } from './graph'
 
 const PLANS = [
   { id: 'p1', title: 'Platform Team', container: { type: 'group' } },
@@ -127,4 +128,440 @@ test('graph recusa @odata.nextLink fora de https://graph.microsoft.com antes de 
   await assert.rejects(() => graph.list('/me/planner/tasks'), /unexpected Graph origin/i)
   assert.deepEqual(calls, ['https://graph.microsoft.com/v1.0/me/planner/tasks'])
   assert.equal(tokenRequests, 1)
+})
+
+const CLIENT_ID = '11111111-2222-3333-4444-555555555555'
+const TENANT_ID = '22222222-3333-4444-5555-666666666666'
+
+function createMemStores(initialSettings: Record<string, any> = {}, initialSecrets: Record<string, string> = {}) {
+  const settingsData: Record<string, any> = { ...initialSettings }
+  const secretsData: Record<string, string> = { ...initialSecrets }
+  let deleteCount = 0
+  return {
+    settingsData,
+    secretsData,
+    get deleteCount() {
+      return deleteCount
+    },
+    settings: {
+      get: async (k: string) => settingsData[k],
+      set: async (k: string, v: any) => void (settingsData[k] = v)
+    },
+    secrets: {
+      get: async (k: string) => secretsData[k] ?? null,
+      set: async (k: string, v: string) => void (secretsData[k] = v),
+      delete: async (k: string) => {
+        deleteCount++
+        delete secretsData[k]
+      }
+    }
+  }
+}
+
+function stubAuth(overrides: Partial<NonNullable<WorkerDeps['auth']>> = {}) {
+  return {
+    getAccessToken: async () => 'token-falso',
+    start: async () => ({ url: 'x' }),
+    status: async () => ({ status: 'idle' as const }),
+    info: async () => ({ clientId: 'c', tenantId: 't', connected: true, authorizedAt: 1, scopes: 'Tasks.Read', redirectUri: 'r', protection: 'os-keyring' }),
+    disconnect: async () => {},
+    onConnected: () => {},
+    close: () => {},
+    ...overrides
+  }
+}
+
+test('auth conclui callback PKCE, valida code_verifier, salva tokens e dispara onConnected', async () => {
+  const stores = createMemStores()
+  let handle!: (q: URLSearchParams) => Promise<{ status: number; html: string; close?: boolean }>
+  let connectedEvents = 0
+  let capturedChallenge = ''
+  const auth = createAuth({
+    settings: stores.settings,
+    secrets: stores.secrets,
+    listen: async (_port, h) => {
+      handle = h
+      return { close: () => {} }
+    },
+    fetchImpl: (async (url: any, init: any) => {
+      assert.equal(String(url), `https://login.microsoftonline.com/${TENANT_ID}/oauth2/v2.0/token`)
+      const params = new URLSearchParams(String(init?.body))
+      assert.equal(params.get('grant_type'), 'authorization_code')
+      assert.equal(params.get('code'), 'codigo-123')
+      assert.equal(params.get('redirect_uri'), 'http://localhost:43120/callback')
+      assert.equal(params.get('client_id'), CLIENT_ID)
+      assert.equal(params.get('scope'), 'https://graph.microsoft.com/Tasks.Read offline_access')
+      const verifier = params.get('code_verifier') ?? ''
+      const expected = createHash('sha256').update(verifier).digest('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
+      assert.equal(expected, capturedChallenge)
+      return new Response(
+        JSON.stringify({ access_token: 'at-1', refresh_token: 'rt-1', expires_in: 3600, scope: 'https://graph.microsoft.com/Tasks.Read' }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      )
+    }) as any
+  })
+  auth.onConnected(() => {
+    connectedEvents++
+  })
+  const { url } = await auth.start({ clientId: CLIENT_ID, tenantId: TENANT_ID })
+  const u = new URL(url)
+  capturedChallenge = u.searchParams.get('code_challenge') ?? ''
+  const state = u.searchParams.get('state') ?? ''
+
+  const res = await handle(new URLSearchParams({ code: 'codigo-123', state }))
+  assert.equal(res.status, 200)
+  assert.equal(res.close, true)
+  assert.equal(connectedEvents, 1)
+  assert.equal((await auth.status()).status, 'connected')
+  assert.equal((await auth.info()).connected, true)
+  const saved = JSON.parse(stores.secretsData['entra.tokens'])
+  assert.equal(saved.access_token, 'at-1')
+  assert.equal(saved.refresh_token, 'rt-1')
+  auth.close()
+})
+
+test('auth rejeita state inválido, trata access_denied e falha sem code sem chamar /token', async () => {
+  const stores = createMemStores()
+  let handle!: (q: URLSearchParams) => Promise<{ status: number; html: string; close?: boolean }>
+  const auth = createAuth({
+    settings: stores.settings,
+    secrets: stores.secrets,
+    listen: async (_port, h) => {
+      handle = h
+      return { close: () => {} }
+    },
+    fetchImpl: (async () => {
+      assert.fail('não deveria chamar /token')
+    }) as any
+  })
+  const { url } = await auth.start({ clientId: CLIENT_ID, tenantId: TENANT_ID })
+  const state = new URL(url).searchParams.get('state') ?? ''
+
+  const bad = await handle(new URLSearchParams({ code: 'x', state: 'errado' }))
+  assert.equal(bad.status, 400)
+  assert.ok(!bad.close)
+  assert.equal((await auth.status()).status, 'pending')
+
+  const noCode = await handle(new URLSearchParams({ state }))
+  assert.equal(noCode.status, 400)
+  assert.equal(noCode.close, true)
+  assert.equal((await auth.status()).status, 'failed')
+
+  const { url: url2 } = await auth.start({ clientId: CLIENT_ID, tenantId: TENANT_ID })
+  const state2 = new URL(url2).searchParams.get('state') ?? ''
+  const denied = await handle(new URLSearchParams({ error: 'access_denied', state: state2 }))
+  assert.equal(denied.status, 200)
+  assert.equal(denied.close, true)
+  assert.deepEqual(await auth.status(), { status: 'failed', message: 'Você recusou o login.' })
+  auth.close()
+})
+
+test('auth renova token expirado, gira refresh_token e deduplica chamadas concorrentes', async () => {
+  const stores = createMemStores(
+    { clientId: CLIENT_ID, tenantId: TENANT_ID },
+    {
+      'entra.tokens': JSON.stringify({
+        access_token: 'at-old',
+        refresh_token: 'rt-1',
+        expires_at: 100,
+        authorized_at: 10,
+        scopes: 'Tasks.Read',
+        client_id: CLIENT_ID,
+        tenant_id: TENANT_ID
+      })
+    }
+  )
+  let tokenCalls = 0
+  const auth = createAuth({
+    settings: stores.settings,
+    secrets: stores.secrets,
+    now: () => 500,
+    fetchImpl: (async (_url: any, init: any) => {
+      tokenCalls++
+      const params = new URLSearchParams(String(init?.body))
+      assert.equal(params.get('grant_type'), 'refresh_token')
+      assert.equal(params.get('refresh_token'), 'rt-1')
+      await Promise.resolve()
+      return new Response(JSON.stringify({ access_token: 'at-2', refresh_token: 'rt-2', expires_in: 3600 }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' }
+      })
+    }) as any
+  })
+  const [t1, t2] = await Promise.all([auth.getAccessToken(), auth.getAccessToken()])
+  assert.equal(t1, 'at-2')
+  assert.equal(t2, 'at-2')
+  assert.equal(tokenCalls, 1)
+  assert.equal(JSON.parse(stores.secretsData['entra.tokens']).refresh_token, 'rt-2')
+})
+
+test('auth limpa tokens em invalid_grant e preserva tokens em falha de rede', async () => {
+  const stores = createMemStores(
+    { clientId: CLIENT_ID, tenantId: TENANT_ID },
+    {
+      'entra.tokens': JSON.stringify({
+        access_token: 'at-old',
+        refresh_token: 'rt-1',
+        expires_at: 100,
+        authorized_at: 10,
+        scopes: 'Tasks.Read',
+        client_id: CLIENT_ID,
+        tenant_id: TENANT_ID
+      })
+    }
+  )
+  let mode: 'offline' | 'invalid_grant' = 'offline'
+  const auth = createAuth({
+    settings: stores.settings,
+    secrets: stores.secrets,
+    now: () => 500,
+    fetchImpl: (async () => {
+      if (mode === 'offline') throw new TypeError('network down')
+      return new Response(JSON.stringify({ error: 'invalid_grant' }), {
+        status: 400,
+        headers: { 'content-type': 'application/json' }
+      })
+    }) as any
+  })
+  await assert.rejects(() => auth.getAccessToken(), (e: any) => e instanceof PlannerError && e.code === 'offline')
+  assert.equal(stores.deleteCount, 0)
+  assert.ok(stores.secretsData['entra.tokens'])
+
+  mode = 'invalid_grant'
+  await assert.rejects(() => auth.getAccessToken(), (e: any) => e instanceof PlannerError && e.code === 'unauthenticated')
+  assert.equal(stores.deleteCount, 1)
+  assert.equal(stores.secretsData['entra.tokens'], undefined)
+})
+
+test('auth faz fallback para memória quando o chaveiro falha ao salvar', async () => {
+  const stores = createMemStores()
+  let handle!: (q: URLSearchParams) => Promise<{ status: number; html: string; close?: boolean }>
+  const auth = createAuth({
+    settings: stores.settings,
+    secrets: {
+      ...stores.secrets,
+      set: async () => {
+        throw new Error('keyring indisponível')
+      }
+    },
+    listen: async (_port, h) => {
+      handle = h
+      return { close: () => {} }
+    },
+    fetchImpl: (async () =>
+      new Response(JSON.stringify({ access_token: 'at-mem', refresh_token: 'rt-mem', expires_in: 3600 }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' }
+      })) as any
+  })
+  const { url } = await auth.start({ clientId: CLIENT_ID, tenantId: TENANT_ID })
+  const state = new URL(url).searchParams.get('state') ?? ''
+  await handle(new URLSearchParams({ code: 'codigo-mem', state }))
+
+  assert.equal(await auth.getAccessToken(), 'at-mem')
+  const info = await auth.info()
+  assert.equal(info.connected, true)
+  assert.equal(info.protection, 'unavailable')
+  auth.close()
+})
+
+test('graph renova token uma vez em 401 e falha como unauthenticated no segundo 401', async () => {
+  const forces: boolean[] = []
+  let firstCall = true
+  const graphOk = createGraph({
+    auth: {
+      getAccessToken: async (opts) => {
+        forces.push(Boolean(opts?.force))
+        return `tok-${forces.length}`
+      }
+    },
+    fetchImpl: (async () => {
+      if (firstCall) {
+        firstCall = false
+        return new Response('{}', { status: 401 })
+      }
+      return new Response(JSON.stringify({ value: [{ id: 't1' }] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' }
+      })
+    }) as any
+  })
+  const items = await graphOk.list('/me/planner/tasks')
+  assert.deepEqual(items, [{ id: 't1' }])
+  assert.deepEqual(forces, [false, true])
+
+  let calls = 0
+  const graphFail = createGraph({
+    auth: { getAccessToken: async () => 'tok' },
+    fetchImpl: (async () => {
+      calls++
+      return new Response('{}', { status: 401 })
+    }) as any
+  })
+  await assert.rejects(() => graphFail.list('/me/planner/tasks'), (e: any) => e instanceof PlannerError && e.code === 'unauthenticated')
+  assert.equal(calls, 2)
+})
+
+test('graph interpreta Retry-After em segundos e HTTP-date (429/503) e trata 403', async () => {
+  const base = Date.parse('Wed, 09 Dec 2026 05:00:00 GMT')
+  assert.equal(parseRetryAfterSeconds('120', 0), 120)
+  assert.equal(parseRetryAfterSeconds('0', 0), 1)
+  assert.equal(parseRetryAfterSeconds('-5', 0), 60)
+  assert.equal(parseRetryAfterSeconds('invalido', 0), 60)
+  assert.equal(parseRetryAfterSeconds(null, 0), 60)
+  assert.equal(parseRetryAfterSeconds('Wed, 09 Dec 2026 05:02:30 GMT', base), 150)
+  assert.equal(parseRetryAfterSeconds('Wed, 09 Dec 2026 04:59:00 GMT', base), 1)
+
+  const auth = { getAccessToken: async () => 'tok' }
+  const g429 = createGraph({
+    auth,
+    fetchImpl: (async () => new Response('{}', { status: 429, headers: { 'retry-after': '45' } })) as any
+  })
+  await assert.rejects(() => g429.list('/me/planner/tasks'), (e: any) => e instanceof PlannerError && e.code === 'throttled' && e.retryAfterMs === 45_000)
+
+  const g503 = createGraph({
+    auth,
+    now: () => base,
+    fetchImpl: (async () => new Response('{}', { status: 503, headers: { 'retry-after': 'Wed, 09 Dec 2026 05:02:30 GMT' } })) as any
+  })
+  await assert.rejects(() => g503.list('/me/planner/tasks'), (e: any) => e instanceof PlannerError && e.code === 'throttled' && e.retryAfterMs === 150_000)
+
+  const g403 = createGraph({
+    auth,
+    fetchImpl: (async () => new Response('{}', { status: 403 })) as any
+  })
+  await assert.rejects(() => g403.list('/me/planner/tasks'), (e: any) => e instanceof PlannerError && e.code === 'error' && /403.*Tasks\.Read/.test(e.message))
+})
+
+test('worker preserva snapshot em cache em erro offline e throttling 429 sem sobrescrever storage', async () => {
+  const cachedSnap = {
+    status: 'ready',
+    fetchedAt: 100,
+    tenantId: 't',
+    plans: [{ id: 'p1', title: 'Platform Team', container: 'group', mine: 1, shown: true }],
+    tasks: [{ id: 't-cache', title: 'Tarefa em cache', planId: 'p1', bucketName: 'Fazendo', percentComplete: 0, priority: 5, dueDateTime: null, createdDateTime: null }]
+  }
+  const host = mockHost({ settings: { tenantId: 't' }, storage: { snapshot: cachedSnap } })
+  let nextErr = new PlannerError('offline', 'Sem conexão.')
+  const graph = {
+    get: async () => ({}),
+    list: async () => {
+      throw nextErr
+    }
+  }
+  const auth = stubAuth()
+  const worker = await mountWorker({ default: (orca: any) => main.default(orca, { auth, graph }), deactivate: main.deactivate } as any, { host })
+
+  const s1: any = await worker.request('planner.get', { refresh: true })
+  assert.equal(s1.status, 'offline')
+  assert.equal(s1.fetchedAt, 100)
+  assert.equal(s1.tasks.length, 1)
+  assert.equal((host.data().storage.snapshot as any).status, 'ready')
+
+  nextErr = new PlannerError('throttled', 'O Graph pediu para esperar 30s.', 30_000)
+  const s2: any = await worker.request('planner.get', { refresh: true })
+  assert.equal(s2.status, 'error')
+  assert.match(s2.message, /30s/)
+  assert.equal(s2.fetchedAt, 100)
+  assert.equal(s2.tasks.length, 1)
+  assert.equal((host.data().storage.snapshot as any).status, 'ready')
+  await worker.deactivate()
+})
+
+test('worker faz stale-while-revalidate devolvendo cache imediato e atualizando em segundo plano', async () => {
+  const cachedSnap = {
+    status: 'ready',
+    fetchedAt: 100,
+    tenantId: 't',
+    plans: [{ id: 'p1', title: 'Platform Team', container: 'group', mine: 1, shown: true }],
+    tasks: [{ id: 't-old', title: 'Antiga', planId: 'p1', bucketName: 'Fazendo', percentComplete: 0, priority: 5, dueDateTime: null, createdDateTime: null }]
+  }
+  const host = mockHost({ settings: { tenantId: 't' }, storage: { snapshot: cachedSnap } })
+  let release!: () => void
+  const gate = new Promise<void>((r) => {
+    release = r
+  })
+  const auth = stubAuth()
+  const graph = {
+    get: async () => ({}),
+    list: async (path: string) => {
+      if (path === '/me/planner/plans') {
+        await gate
+        return PLANS
+      }
+      if (path === '/me/planner/tasks') return TASKS
+      const m = path.match(/plans\/([^/]+)\/buckets$/)
+      return m ? (BUCKETS as any)[m[1]] ?? [] : []
+    }
+  }
+  const worker = await mountWorker({ default: (orca: any) => main.default(orca, { auth, graph, now: () => 200 }), deactivate: main.deactivate } as any, { host })
+
+  const first: any = await worker.request('planner.get', {})
+  assert.equal(first.fetchedAt, 100)
+  assert.equal(first.tasks.length, 1)
+
+  release()
+  for (let i = 0; i < 50 && worker.posts.length === 0; i++) {
+    await new Promise((r) => setTimeout(r, 0))
+  }
+  assert.deepEqual(worker.posts[0], { event: 'planner.changed', payload: { fetchedAt: 200, status: 'ready' } })
+
+  const second: any = await worker.request('planner.get', {})
+  assert.equal(second.fetchedAt, 200)
+  assert.equal(second.tasks.length, 3)
+  assert.equal((host.data().storage.snapshot as any).fetchedAt, 200)
+  await worker.deactivate()
+})
+
+test('worker tolera falha ao ler buckets de um plano sem perder os cards', async () => {
+  const baseFetch = fakeGraphFetch([])
+  const fetchImpl: typeof fetch = (async (url: any, init: any) => {
+    if (String(url).includes('/plans/p1/buckets')) {
+      return new Response(JSON.stringify({ error: { message: 'erro interno' } }), {
+        status: 500,
+        headers: { 'content-type': 'application/json' }
+      })
+    }
+    return baseFetch(url, init)
+  }) as any
+  const auth = stubAuth()
+  const graph = createGraph({ auth, fetchImpl })
+  const host = mockHost({ settings: { tenantId: 't' } })
+  const worker = await mountWorker({ default: (orca: any) => main.default(orca, { auth, graph, now: () => 5 }), deactivate: main.deactivate } as any, { host })
+
+  const s: any = await worker.request('planner.get', { refresh: true })
+  assert.equal(s.status, 'ready')
+  assert.equal(s.tasks.length, 3)
+  assert.equal(s.tasks.find((t: any) => t.id === 't1')?.bucketName, '')
+  await worker.deactivate()
+})
+
+test('worker limpa cache e tokens em auth.disconnect', async () => {
+  const cachedSnap = {
+    status: 'ready',
+    fetchedAt: 100,
+    tenantId: 't',
+    plans: [{ id: 'p1', title: 'Platform Team', container: 'group', mine: 1, shown: true }],
+    tasks: [{ id: 't-cache', title: 'Tarefa em cache', planId: 'p1', bucketName: 'Fazendo', percentComplete: 0, priority: 5, dueDateTime: null, createdDateTime: null }]
+  }
+  const host = mockHost({ settings: { tenantId: 't' }, storage: { snapshot: cachedSnap } })
+  let disconnected = false
+  const auth = stubAuth({
+    getAccessToken: async () => {
+      if (disconnected) throw new PlannerError('needs-setup', 'Informe o client ID e o tenant.')
+      return 'token-falso'
+    },
+    disconnect: async () => {
+      disconnected = true
+    }
+  })
+  const graph = createGraph({ auth, fetchImpl: fakeGraphFetch([]) })
+  const worker = await mountWorker({ default: (orca: any) => main.default(orca, { auth, graph }), deactivate: main.deactivate } as any, { host })
+
+  const s: any = await worker.request('auth.disconnect')
+  assert.equal(disconnected, true)
+  assert.equal(host.data().storage.snapshot, undefined)
+  assert.equal(s.status, 'needs-setup')
+  assert.equal(s.tasks.length, 0)
+  await worker.deactivate()
 })

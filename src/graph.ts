@@ -19,7 +19,32 @@ function resolveGraphUrl(url: string): string {
   return resolved.toString()
 }
 
-export function createGraph({ auth, fetchImpl = globalThis.fetch }: { auth: Pick<Auth, 'getAccessToken'>; fetchImpl?: typeof fetch }) {
+/** Interpreta Retry-After em segundos ou HTTP-date (RFC 9110), com fallback seguro de 60s. */
+export function parseRetryAfterSeconds(header: string | null, now = Date.now()): number {
+  if (!header) return 60
+  const trimmed = header.trim()
+  if (!trimmed) return 60
+  if (/^[+-]?\d+(\.\d+)?$/.test(trimmed)) {
+    const seconds = Number(trimmed)
+    if (!Number.isFinite(seconds) || seconds < 0) return 60
+    return seconds === 0 ? 1 : Math.ceil(seconds)
+  }
+  const dateMs = Date.parse(trimmed)
+  if (!Number.isNaN(dateMs)) {
+    return Math.max(1, Math.ceil((dateMs - now) / 1000))
+  }
+  return 60
+}
+
+export function createGraph({
+  auth,
+  fetchImpl = globalThis.fetch,
+  now = Date.now
+}: {
+  auth: Pick<Auth, 'getAccessToken'>
+  fetchImpl?: typeof fetch
+  now?: () => number
+}) {
   async function get(url: string, retried = false): Promise<any> {
     const target = resolveGraphUrl(url)
     const token = await auth.getAccessToken({ force: retried })
@@ -39,7 +64,7 @@ export function createGraph({ auth, fetchImpl = globalThis.fetch }: { auth: Pick
     }
     if (response.status === 401 && !retried) return get(url, true)
     if (response.status === 429 || response.status === 503) {
-      const seconds = Number(response.headers.get('retry-after')) || 60
+      const seconds = parseRetryAfterSeconds(response.headers.get('retry-after'), now())
       throw new PlannerError('throttled', `O Graph pediu para esperar ${seconds}s.`, seconds * 1000)
     }
     const body: any = await response.json().catch(() => ({}))
@@ -58,7 +83,8 @@ export function createGraph({ auth, fetchImpl = globalThis.fetch }: { auth: Pick
     for (let i = 0; next && i < MAX_PAGES; i++) {
       const body: any = await get(next)
       items.push(...(Array.isArray(body.value) ? body.value : []))
-      next = body['@odata.nextLink']
+      const nextLink = body['@odata.nextLink']
+      next = typeof nextLink === 'string' && nextLink.trim() ? nextLink : undefined
     }
     return items
   }
