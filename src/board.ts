@@ -561,12 +561,12 @@ function mountBoard(): void {
     }
   })
   const STATUS_OPTIONS: DropdownOption[] = [
+    { value: 'all', label: 'Todas (com concluídas)' },
     { value: 'open', label: 'Abertas' },
     { value: 'not-started', label: 'Não iniciadas' },
     { value: 'in-progress', label: 'Em andamento' },
     { value: 'overdue', label: 'Atrasadas' },
-    { value: 'completed', label: 'Concluídas' },
-    { value: 'all', label: 'Todas (com concluídas)' }
+    { value: 'completed', label: 'Concluídas' }
   ]
   statusDropdown.setOptions(STATUS_OPTIONS, state.filters.status)
 

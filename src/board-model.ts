@@ -26,7 +26,7 @@ export const DEFAULT_FILTERS: BoardFilters = {
   planId: 'all',
   query: '',
   assignee: 'all',
-  status: 'open',
+  status: 'all',
   priority: 'all',
   bucket: 'all',
   due: 'all',

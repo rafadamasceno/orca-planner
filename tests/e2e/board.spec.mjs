@@ -97,7 +97,10 @@ test('2. Modo Lista preserva scrollTop sem pulo ao clicar em task no meio da tab
 })
 
 test('3. Preferências (viewMode, groupBy, plano, filtros e ordenação) persistem após page.reload()', async ({ page }) => {
-  // Muda para Atribuído a, seleciona plano p1, status Todas e prioridade Urgente e importante
+  // Padrão inicial deve ser status = Todas (com concluídas)
+  await expect(page.locator('[data-filter="status"]')).toContainText('Todas (com concluídas)')
+
+  // Muda para Atribuído a, seleciona plano p1, status Abertas (não-padrão) e prioridade Urgente e importante
   await page.locator('[data-filter="group"]').click()
   await page.locator('[data-popover="group"] [data-value="assignee"]').click()
 
@@ -105,7 +108,7 @@ test('3. Preferências (viewMode, groupBy, plano, filtros e ordenação) persist
   await page.locator('[data-popover="plan"] [data-value="p1"]').click()
 
   await page.locator('[data-filter="status"]').click()
-  await page.locator('[data-popover="status"] [data-value="all"]').click()
+  await page.locator('[data-popover="status"] [data-value="open"]').click()
 
   await page.locator('[data-filter="priority"]').click()
   await page.locator('[data-popover="priority"] [data-value="important"]').click()
@@ -114,7 +117,7 @@ test('3. Preferências (viewMode, groupBy, plano, filtros e ordenação) persist
   await page.reload()
   await expect(page.locator('[data-filter="group"]')).toContainText('Atribuído a')
   await expect(page.locator('[data-filter="plan"]')).toContainText('Platform Team')
-  await expect(page.locator('[data-filter="status"]')).toContainText('Todas (com concluídas)')
+  await expect(page.locator('[data-filter="status"]')).toContainText('Abertas')
   await expect(page.locator('[data-filter="priority"]')).toContainText('Urgente e importante')
 
   // Também testa persistência do modo Lista
@@ -309,9 +312,13 @@ test('7. Drag & Drop: cards entre colunas (Bucket, Status, Atribuído a), bloque
   expect(assigneeColsAfterReload.indexOf('assignee:u-ana')).toBeLessThan(assigneeColsAfterReload.indexOf('assignee:me'))
 })
 
-test('8. Selecionar plano não exibe Limpar filtros e Limpar filtros mantém o plano selecionado', async ({ page }) => {
+test('8. Selecionar plano não exibe Limpar filtros e Limpar filtros restaura status Todas mantendo o plano', async ({ page }) => {
   const clearBtn = page.getByRole('button', { name: 'Limpar filtros' })
   await expect(clearBtn).toBeHidden()
+  await expect(page.locator('[data-filter="status"]')).toContainText('Todas (com concluídas)')
+
+  // Concluídas (t4 em Em progresso) ficam recolhidas em "Concluídas (1)" no estado padrão.
+  await expect(page.locator('section.column[data-col-id="bucket:id:b2"] details.completed-details summary')).toContainText('Concluídas (1)')
 
   // Selecionar plano p1 é contexto/navegação — não deve exibir "Limpar filtros".
   await page.locator('[data-filter="plan"]').click()
@@ -319,16 +326,19 @@ test('8. Selecionar plano não exibe Limpar filtros e Limpar filtros mantém o p
   await expect(page.locator('[data-filter="plan"]')).toContainText('Platform Team')
   await expect(clearBtn).toBeHidden()
 
-  // Ativar filtro de prioridade e busca dentro de p1 exibe "Limpar filtros".
+  // Ativar filtros de status, prioridade e busca dentro de p1 exibe "Limpar filtros".
+  await page.locator('[data-filter="status"]').click()
+  await page.locator('[data-popover="status"] [data-value="open"]').click()
   await page.locator('[data-filter="priority"]').click()
   await page.locator('[data-popover="priority"] [data-value="urgent"]').click()
   await page.getByLabel('Buscar cards').fill('certificado')
   await expect(clearBtn).toBeVisible()
 
-  // Clicar em "Limpar filtros" limpa busca e prioridade mas mantém Platform Team (p1) selecionado.
+  // Clicar em "Limpar filtros" restaura status para "Todas (com concluídas)" mantendo Platform Team (p1) selecionado.
   await clearBtn.click()
   await expect(clearBtn).toBeHidden()
   await expect(page.locator('[data-filter="plan"]')).toContainText('Platform Team')
+  await expect(page.locator('[data-filter="status"]')).toContainText('Todas (com concluídas)')
   await expect(page.locator('[data-filter="priority"]')).toContainText('Qualquer prioridade')
   await expect(page.getByLabel('Buscar cards')).toHaveValue('')
 })

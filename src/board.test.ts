@@ -324,12 +324,17 @@ test('agrupamento por Status sempre exibe Não iniciada, Em andamento e Concluí
 })
 
 test('filtros combinam plano, bucket, prioridade, status, usuário individual, prazo, rótulo e busca sem acento', () => {
+  assert.equal(DEFAULT_FILTERS.status, 'all')
   assert.equal(hasActiveFilters(DEFAULT_FILTERS), false)
+  assert.equal(hasActiveFilters({ ...DEFAULT_FILTERS, status: 'open' }), true)
   // Seleção de plano é contexto/navegação, não conta como filtro ativo em "Limpar filtros".
   assert.equal(hasActiveFilters({ ...DEFAULT_FILTERS, planId: 'p1' }), false)
   assert.equal(hasActiveFilters({ ...DEFAULT_FILTERS, planId: 'p1', priority: 'urgent' }), true)
+  // Padrão (status='all') inclui concluídas (t3) mas continua respeitando planos ocultos (t6).
+  assert.equal(filterBoardTasks(SNAPSHOT, DEFAULT_FILTERS, NOW).some((t) => t.id === 't3'), true)
+  assert.equal(filterBoardTasks(SNAPSHOT, { ...DEFAULT_FILTERS, status: 'open' }, NOW).some((t) => t.id === 't3'), false)
   assert.equal(
-    filterBoardTasks(SNAPSHOT, { ...DEFAULT_FILTERS, status: 'all' }, NOW).some((t) => t.id === 't6'),
+    filterBoardTasks(SNAPSHOT, DEFAULT_FILTERS, NOW).some((t) => t.id === 't6'),
     false
   )
   assert.deepEqual(
