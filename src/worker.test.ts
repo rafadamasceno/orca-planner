@@ -688,7 +688,7 @@ test('worker lê detalhes via GET, cacheia só em memória e limpa cache em refr
   const fetchImpl: typeof fetch = (async (url: any, init: any) => {
     const u = String(url)
     if (u.includes('/planner/tasks/')) {
-      assert.ok(!init?.method || init.method === 'GET', 'detalhes na fase 1 só fazem GET')
+      assert.ok(!init?.method || init.method === 'GET', 'leitura de detalhes só faz GET')
       calls.push(`${init?.method ?? 'GET'} ${u.replace('https://graph.microsoft.com/v1.0', '')}`)
       detailHits++
       return new Response(
@@ -1146,5 +1146,69 @@ test('worker plan.buckets traz buckets vazios novos, renomeia cards e preserva o
   assert.ok(cachedSnap.buckets.some((b: any) => b.id === 'b3' && b.planId === 'p2'))
   assert.equal(cachedSnap.tasks.find((t: any) => t.id === 't1')?.bucketName, 'Em execução')
   assert.equal(worker.posts.length, postsBefore + 1)
+  await worker.deactivate()
+})
+
+test('worker task.update respeita input.etag após polling em segundo plano e retorna conflict 409 sem sobrescrever', async () => {
+  const patchIfMatchHeaders: string[] = []
+  let serverTask: any = {
+    id: 't1',
+    title: 'Título visto no painel',
+    planId: 'p1',
+    bucketId: 'b1',
+    percentComplete: 0,
+    priority: 5,
+    dueDateTime: null,
+    '@odata.etag': 'W/"v1"',
+    assignments: { me: {} }
+  }
+
+  const fetchImpl: typeof fetch = (async (url: any, init: any) => {
+    const method = String(init?.method ?? 'GET').toUpperCase()
+    const pathOnly = String(url).replace('https://graph.microsoft.com/v1.0', '')
+    const json = (value: any, status = 200) => new Response(JSON.stringify(value), { status, headers: { 'content-type': 'application/json' } })
+    if (method === 'GET') {
+      if (pathOnly === '/me/planner/plans') return json({ value: [PLANS[0]] })
+      if (pathOnly === '/me/planner/tasks') return json({ value: [serverTask] })
+      if (pathOnly === '/planner/plans/p1/tasks') return json({ value: [serverTask] })
+      if (pathOnly === '/planner/plans/p1/buckets') return json({ value: BUCKETS.p1 })
+      if (pathOnly === '/planner/tasks/t1') return json(serverTask)
+      return new Response('{}', { status: 404 })
+    }
+    assert.equal(method, 'PATCH')
+    const headers = (init?.headers ?? {}) as Record<string, string>
+    const ifMatch = headers['if-match'] ?? ''
+    patchIfMatchHeaders.push(ifMatch)
+    if (ifMatch !== serverTask['@odata.etag']) {
+      return new Response('{}', { status: 409 })
+    }
+    const body = JSON.parse(String(init.body))
+    serverTask = { ...serverTask, ...body, '@odata.etag': 'W/"v3"' }
+    return new Response(null, { status: 204 })
+  }) as any
+
+  const auth = stubAuth()
+  const graph = createGraph({ auth, fetchImpl })
+  const host = mockHost({ settings: { tenantId: 't' } })
+  const worker = await mountWorker({ default: (orca: any) => main.default(orca, { auth, graph, now: () => 600 }), deactivate: main.deactivate } as any, { host })
+
+  const s1: any = await worker.request('planner.get', { refresh: true })
+  const panelSeenEtag = s1.tasks[0].etag
+  assert.equal(panelSeenEtag, 'W/"v1"')
+
+  // Edição externa no Planner seguida de polling que já atualizou o snapshot do worker para W/"v2".
+  serverTask = { ...serverTask, title: 'Título externo v2', '@odata.etag': 'W/"v2"' }
+  const s2: any = await worker.request('planner.get', { refresh: true })
+  assert.equal(s2.tasks[0].etag, 'W/"v2"')
+
+  const res: any = await worker.request('task.update', {
+    id: 't1',
+    etag: panelSeenEtag,
+    patch: { title: 'Sobrescreveria v2 se usasse currentTask.etag' }
+  })
+  assert.deepEqual(patchIfMatchHeaders, ['W/"v1"'])
+  assert.equal(res.conflict, true)
+  assert.equal(res.task.title, 'Título externo v2')
+  assert.equal(res.task.etag, 'W/"v2"')
   await worker.deactivate()
 })

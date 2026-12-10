@@ -436,6 +436,7 @@ test('TaskDetail edita status, bucket, prioridade, título, prazo, descrição e
     fetchedAt: 1_700_000_100_000
   }
   const taskUpdates: TaskPatch[] = []
+  const taskEtags: (string | undefined)[] = []
   const detailsUpdates: TaskDetailsPatch[] = []
 
   const host = mockHost({
@@ -443,8 +444,9 @@ test('TaskDetail edita status, bucket, prioridade, título, prazo, descrição e
       'auth.info': () => ({ ...INFO, connected: true, clientId: 'c', tenantId: 'tid', scopes: 'Tasks.ReadWrite' }),
       'planner.get': () => ({ ...READY, tasks: [taskState, ...READY.tasks.slice(1)] }),
       'task.details': () => detailsState,
-      'task.update': ({ patch }: { id: string; patch: TaskPatch }) => {
+      'task.update': ({ etag, patch }: { id: string; etag?: string; patch: TaskPatch }) => {
         taskUpdates.push(patch)
+        taskEtags.push(etag)
         taskState = {
           ...taskState,
           ...patch,
@@ -509,6 +511,7 @@ test('TaskDetail edita status, bucket, prioridade, título, prazo, descrição e
     { priority: 3 },
     { title: 'Título editado', dueDateTime: null }
   ])
+  assert.deepEqual(taskEtags, ['W/"t1"', 'W/"t-next"', 'W/"t-next"', 'W/"t-next"'])
   assert.deepEqual(detailsUpdates, [
     { description: 'Nova nota detalhada' },
     { checklistItems: [{ id: 'c2', isChecked: true }] },
@@ -590,7 +593,14 @@ test('conflito 409 atualiza rascunhos e sessão Tasks.Read exibe aviso e bloquei
       'planner.get': () => READY,
       'task.details': () => ({ taskId: 't1', description: '', checklist: [], fetchedAt: 1, etag: 'W/"d1"' }),
       'task.update': () => ({
-        task: { ...READY.tasks[0], title: 'Editado no Planner web', bucketId: 'b2', bucketName: 'Feito', etag: 'W/"t-409"' },
+        task: {
+          ...READY.tasks[0],
+          title: 'Editado no Planner web',
+          dueDateTime: '2026-12-25T00:00:00Z',
+          bucketId: 'b2',
+          bucketName: 'Feito',
+          etag: 'W/"t-409"'
+        },
         conflict: true,
         message: 'Conflito 409 detectado. Dados recarregados.'
       })
@@ -599,9 +609,12 @@ test('conflito 409 atualiza rascunhos e sessão Tasks.Read exibe aviso e bloquei
 
   const v1 = await mount(panel, { host: hostConflict })
   await v1.press({ label: 'Renovar certificado' })
+  await v1.type({ type: 'Input', label: 'Título' }, 'Meu rascunho', { replace: true })
+  await v1.type({ type: 'Input', label: 'Prazo (AAAA-MM-DD)' }, '2027-02-01', { replace: true })
   await v1.select({ type: 'Select', label: 'Status' }, '100')
   assert.ok(v1.find({ type: 'Callout', text: /Conflito 409 detectado/ }))
   assert.equal(v1.find({ type: 'Input', label: 'Título' })?.props.value, 'Editado no Planner web')
+  assert.equal(v1.find({ type: 'Input', label: 'Prazo (AAAA-MM-DD)' })?.props.value, '2026-12-25')
   assert.deepEqual(v1.errors, [])
   await v1.unmount()
 
@@ -622,4 +635,61 @@ test('conflito 409 atualiza rascunhos e sessão Tasks.Read exibe aviso e bloquei
   assert.deepEqual(v2.warnings, [])
   assert.deepEqual(v2.refusals, [])
   await v2.unmount()
+})
+
+test('TaskDetail preserva rascunhos não salvos ao mudar selects e normaliza comparação de prazo', async () => {
+  let taskState: TaskInfo = {
+    ...READY.tasks[0],
+    dueDateTime: '2026-12-03T14:30:00.000Z',
+    etag: 'W/"t-iso"'
+  }
+  const updates: { etag?: string; patch: TaskPatch }[] = []
+
+  const host = mockHost({
+    requests: {
+      'auth.info': () => ({ ...INFO, connected: true, clientId: 'c', tenantId: 'tid', scopes: 'Tasks.ReadWrite' }),
+      'planner.get': () => ({ ...READY, tasks: [taskState, ...READY.tasks.slice(1)] }),
+      'task.details': () => ({ taskId: 't1', description: '', checklist: [], fetchedAt: 1, etag: 'W/"d1"' }),
+      'task.update': ({ etag, patch }: { id: string; etag?: string; patch: TaskPatch }) => {
+        updates.push({ etag, patch })
+        taskState = {
+          ...taskState,
+          ...patch,
+          bucketName: patch.bucketId === 'b2' ? 'Feito' : taskState.bucketName,
+          etag: `W/"t-${updates.length}"`
+        }
+        return { task: taskState }
+      }
+    }
+  })
+
+  const view = await mount(panel, { host })
+  await view.press({ label: 'Renovar certificado' })
+
+  await view.type({ type: 'Input', label: 'Título' }, 'Rascunho pendente', { replace: true })
+  await view.type({ type: 'Input', label: 'Prazo (AAAA-MM-DD)' }, '2027-01-15', { replace: true })
+
+  await view.select({ type: 'Select', label: 'Status' }, '100')
+  await view.select({ type: 'Select', label: 'Bucket' }, 'b2')
+  await view.select({ type: 'Select', label: 'Prioridade' }, '3')
+
+  // Alterar Status/Bucket/Prioridade não deve apagar rascunhos ainda não salvos de Título e Prazo.
+  assert.equal(view.find({ type: 'Input', label: 'Título' })?.props.value, 'Rascunho pendente')
+  assert.equal(view.find({ type: 'Input', label: 'Prazo (AAAA-MM-DD)' })?.props.value, '2027-01-15')
+
+  // Restaura prazo exibido (2026-12-03) e salva apenas o título: Graph devolveu T14:30:00.000Z, então dueDateTime não deve ir no patch.
+  await view.type({ type: 'Input', label: 'Prazo (AAAA-MM-DD)' }, '2026-12-03', { replace: true })
+  await view.press({ type: 'Button', text: 'Salvar card' })
+
+  assert.deepEqual(updates, [
+    { etag: 'W/"t-iso"', patch: { percentComplete: 100 } },
+    { etag: 'W/"t-1"', patch: { bucketId: 'b2' } },
+    { etag: 'W/"t-2"', patch: { priority: 3 } },
+    { etag: 'W/"t-3"', patch: { title: 'Rascunho pendente' } }
+  ])
+  assert.equal('dueDateTime' in updates[3].patch, false)
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.warnings, [])
+  assert.deepEqual(view.refusals, [])
+  await view.unmount()
 })

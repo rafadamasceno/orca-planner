@@ -294,15 +294,19 @@ function closeTask(): void {
   clearEditState()
 }
 
-async function saveTaskPatch(taskId: string, patch: TaskPatch): Promise<void> {
+async function saveTaskPatch(taskId: string, patch: TaskPatch, etag?: string): Promise<void> {
   if (read(savingTask)) return
   set(savingTask, true)
   set(editNotice, null)
   try {
-    const res = await plugin.request('task.update', { id: taskId, patch }, { timeoutMs: 30_000 })
+    const res = await plugin.request(
+      'task.update',
+      { id: taskId, ...(etag ? { etag } : {}), patch },
+      { timeoutMs: 30_000 }
+    )
     update(snap, (cur) => (cur ? { ...cur, tasks: cur.tasks.map((t) => (t.id === taskId ? res.task : t)) } : cur))
-    set(titleDraft, res.task.title)
-    set(dueDraft, formatDueInput(res.task.dueDateTime))
+    if (patch.title !== undefined || res.conflict) set(titleDraft, res.task.title)
+    if (patch.dueDateTime !== undefined || res.conflict) set(dueDraft, formatDueInput(res.task.dueDateTime))
     set(
       editNotice,
       res.conflict
@@ -367,12 +371,12 @@ async function submitCardForm(task: TaskInfo): Promise<void> {
   }
   const patch: TaskPatch = {}
   if (title !== task.title) patch.title = title
-  if (due.iso !== task.dueDateTime) patch.dueDateTime = due.iso
+  if (formatDueInput(due.iso) !== formatDueInput(task.dueDateTime)) patch.dueDateTime = due.iso
   if (Object.keys(patch).length === 0) {
     set(editNotice, { tone: 'neutral', text: 'Nenhuma alteração pendente no card.' })
     return
   }
-  await saveTaskPatch(task.id, patch)
+  await saveTaskPatch(task.id, patch, task.etag)
 }
 
 function resetFilters(): void {
@@ -616,7 +620,7 @@ function TaskDetail({
             ]}
             onChange={(v) => {
               const pct = Number(v) as 0 | 50 | 100
-              if (String(pct) !== normalizedStatus) void saveTaskPatch(task.id, { percentComplete: pct })
+              if (String(pct) !== normalizedStatus) void saveTaskPatch(task.id, { percentComplete: pct }, task.etag)
             }}
           />
           <Select
@@ -625,7 +629,7 @@ function TaskDetail({
             disabled={taskDisabled || !hasBuckets}
             options={hasBuckets ? bucketOptions : [{ value: '', label: task.bucketName || '(sem bucket)' }]}
             onChange={(v) => {
-              if (v && v !== task.bucketId) void saveTaskPatch(task.id, { bucketId: v })
+              if (v && v !== task.bucketId) void saveTaskPatch(task.id, { bucketId: v }, task.etag)
             }}
           />
           <Select
@@ -640,7 +644,7 @@ function TaskDetail({
             ]}
             onChange={(v) => {
               const p = Number(v)
-              if (String(p) !== normalizedPriority) void saveTaskPatch(task.id, { priority: p })
+              if (String(p) !== normalizedPriority) void saveTaskPatch(task.id, { priority: p }, task.etag)
             }}
           />
         </Row>

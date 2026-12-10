@@ -9,7 +9,7 @@
 Your Microsoft Planner tasks in the [Orca](https://orca.dev) sidebar, powered by Microsoft Graph.
 
 > **Status: Active Development — Phase 1 Live-Validated (`v0.1.1`) · Phase 2 Editing Live-Validated (`feat/phase2-editing`)**
-> Phase 1 (`v0.1.1`) is published and verified end-to-end against Microsoft Entra and Graph. Phase 2 upgrades the delegated scope to `Tasks.ReadWrite` + `offline_access` and adds incremental task editing (status, bucket, priority, title, due date, description, and interactive checklist) with `If-Match` ETag concurrency and `409`/`412` conflict recovery, alongside zero-network automated tests (`41/41` passing) and Orca visual checks (`fresh` and `cached`).
+> Phase 1 (`v0.1.1`) is published and verified end-to-end against Microsoft Entra and Graph. Phase 2 upgrades the delegated scope to `Tasks.ReadWrite` + `offline_access` and adds incremental task editing (status, bucket, priority, title, due date, description, and interactive checklist) with `If-Match` ETag concurrency and `409`/`412` conflict recovery, alongside zero-network automated tests (`43/43` passing) and Orca visual checks (`fresh` and `cached`).
 
 ---
 
@@ -141,7 +141,7 @@ orca plugin open local.planner --panel planner
 Suas tarefas do Microsoft Planner na barra lateral do [Orca](https://orca.dev), via Microsoft Graph.
 
 > **Status: Desenvolvimento ativo — Fase 1 validada ao vivo (`v0.1.1`) · Fase 2 de edição validada ao vivo (`feat/phase2-editing`)**
-> A Fase 1 (`v0.1.1`) está publicada e validada ponta a ponta no Entra e no Graph. A Fase 2 evolui o escopo delegado para `Tasks.ReadWrite` + `offline_access` e adiciona edição incremental dos cards (status, bucket, prioridade, título, prazo, descrição e checklist interativo) com concorrência otimista via ETag (`If-Match`) e recuperação explícita em `409`/`412`, além de testes automatizados sem rede (`41/41` passando) e checagens visuais no Orca (`fresh` e `cached`).
+> A Fase 1 (`v0.1.1`) está publicada e validada ponta a ponta no Entra e no Graph. A Fase 2 evolui o escopo delegado para `Tasks.ReadWrite` + `offline_access` e adiciona edição incremental dos cards (status, bucket, prioridade, título, prazo, descrição e checklist interativo) com concorrência otimista via ETag (`If-Match`) e recuperação explícita em `409`/`412`, além de testes automatizados sem rede (`43/43` passando) e checagens visuais no Orca (`fresh` e `cached`).
 
 ### Problema e escopo
 

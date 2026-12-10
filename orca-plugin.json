@@ -14,7 +14,7 @@
   "icon": "images/icon.png",
   "cover": {
     "path": "images/cover.png",
-    "alt": "Orca Planner sidebar plugin preview showing Microsoft Planner tasks grouped by plan with OAuth 2.0 PKCE read-only architecture."
+    "alt": "Orca Planner sidebar plugin preview showing Microsoft Planner tasks grouped by plan with delegated OAuth 2.0 PKCE architecture."
   },
   "screenshots": [
     {
@@ -31,7 +31,7 @@
     },
     {
       "path": "images/screenshot-connect-dark.png",
-      "alt": "Connect to Planner setup screen in dark theme showing local loopback redirect URI and read-only Keychain notice.",
+      "alt": "Connect to Planner setup screen in dark theme showing local loopback redirect URI and Keychain token storage notice.",
       "caption": "Delegated Entra sign-in with PKCE and local loopback",
       "theme": "dark"
     }

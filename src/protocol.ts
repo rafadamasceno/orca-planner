@@ -134,7 +134,7 @@ declare module 'orca' {
     /** Lê descrição e checklist de um card sob demanda. */
     'task.details': { input: { id: string; refresh?: boolean }; output: TaskDetails }
     /** Atualiza campos do card usando ETag (If-Match) e devolve o estado autoritativo. */
-    'task.update': { input: { id: string; patch: TaskPatch }; output: TaskUpdateResult }
+    'task.update': { input: { id: string; etag?: string; patch: TaskPatch }; output: TaskUpdateResult }
     /** Atualiza descrição e checklist do card usando o ETag próprio de /details. */
     'task.details.update': { input: { id: string; patch: TaskDetailsPatch }; output: TaskDetailsUpdateResult }
   }

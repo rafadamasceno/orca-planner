@@ -503,14 +503,15 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
   )
   orca.panels.handle(
     'task.update',
-    wrap(async (input: { id: string; patch: TaskPatch }): Promise<TaskUpdateResult> => {
+    wrap(async (input: { id: string; etag?: string; patch: TaskPatch }): Promise<TaskUpdateResult> => {
       const id = String(input?.id ?? '').trim()
       if (!id) throw new PlannerError('invalid', 'ID do card inválido.')
       const body = buildTaskPatchBody(input?.patch ?? {})
       const snap = await ensureSnapshot()
       const currentTask = snap?.tasks.find((t) => t.id === id)
+      const etag = typeof input?.etag === 'string' && input.etag.trim() ? input.etag.trim() : currentTask?.etag
       const taskPath = `/planner/tasks/${encodeURIComponent(id)}`
-      if (!currentTask?.etag) {
+      if (!etag) {
         const task = await applyFreshTask(await graph.get(taskPath))
         return {
           task,
@@ -519,7 +520,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
         }
       }
       try {
-        await graph.patch(taskPath, currentTask.etag, body)
+        await graph.patch(taskPath, etag, body)
         const task = await applyFreshTask(await graph.get(taskPath))
         return { task }
       } catch (e: any) {
