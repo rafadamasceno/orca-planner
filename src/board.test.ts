@@ -39,7 +39,7 @@ const SNAPSHOT: Snapshot = {
   fetchedAt: NOW - 120_000,
   tenantId: 'tid-demo',
   meId: 'u-me',
-  meDisplayName: 'Rafa Damasceno',
+  meDisplayName: 'Marina Souza',
   mePhotoDataUrl: FAKE_PHOTO,
   plans: [
     {
@@ -96,7 +96,7 @@ const SNAPSHOT: Snapshot = {
       assigneeCount: 2,
       assigneeIds: ['u-me', 'u-ana'],
       assignees: [
-        { id: 'u-me', displayName: 'Rafa Damasceno', isMe: true, photoDataUrl: FAKE_PHOTO },
+        { id: 'u-me', displayName: 'Marina Souza', isMe: true, photoDataUrl: FAKE_PHOTO },
         { id: 'u-ana', displayName: 'Ana Silva', photoDataUrl: FAKE_PHOTO }
       ],
       appliedCategories: ['category1', 'category2']
@@ -131,7 +131,7 @@ const SNAPSHOT: Snapshot = {
       assignedToMe: true,
       assigneeCount: 1,
       assigneeIds: ['u-me'],
-      assignees: [{ id: 'u-me', displayName: 'Rafa Damasceno', isMe: true, photoDataUrl: FAKE_PHOTO }]
+      assignees: [{ id: 'u-me', displayName: 'Marina Souza', isMe: true, photoDataUrl: FAKE_PHOTO }]
     },
     {
       id: 't4',
@@ -164,7 +164,7 @@ const SNAPSHOT: Snapshot = {
       assignedToMe: true,
       assigneeCount: 1,
       assigneeIds: ['u-me'],
-      assignees: [{ id: 'u-me', displayName: 'Rafa Damasceno', isMe: true, photoDataUrl: FAKE_PHOTO }],
+      assignees: [{ id: 'u-me', displayName: 'Marina Souza', isMe: true, photoDataUrl: FAKE_PHOTO }],
       appliedCategories: ['category1']
     },
     {
@@ -241,7 +241,7 @@ test('agrupamento por Atribuído a exibe nome real + badge Você, fotos, duplica
     cols.map((c) => [c.id, c.title, c.badge ?? null, c.openTasks.map((t) => t.id), c.completedTasks.map((t) => t.id)]),
     [
       ['assignee:unassigned', 'Não atribuídas', null, ['t2'], []],
-      ['assignee:me', 'Rafa Damasceno', 'Você', ['t1', 't5'], ['t3']],
+      ['assignee:me', 'Marina Souza', 'Você', ['t1', 't5'], ['t3']],
       ['assignee:u-ana', 'Ana Silva', null, ['t1'], []],
       ['assignee:u-bruno', 'Bruno Costa', null, ['t4'], []]
     ]
@@ -292,7 +292,7 @@ test('filtros combinam plano, bucket, prioridade, status, usuário individual, p
   assert.deepEqual(
     listAssigneeUsers(SNAPSHOT, 'all').map((u) => [u.id, u.displayName, Boolean(u.isMe)]),
     [
-      ['u-me', 'Rafa Damasceno', true],
+      ['u-me', 'Marina Souza', true],
       ['u-ana', 'Ana Silva', false],
       ['u-bruno', 'Bruno Costa', false]
     ]
@@ -349,7 +349,7 @@ test('ordenação da visualização Lista ordena corretamente por colunas asc e 
 })
 
 test('initialsOf usa iniciais reais e nunca retorna VC; resolveTaskAssignees preserva fallback offline', () => {
-  assert.equal(initialsOf('Rafa Damasceno'), 'RD')
+  assert.equal(initialsOf('Marina Souza'), 'MS')
   assert.equal(initialsOf('Ana Silva'), 'AS')
   assert.equal(initialsOf('Bruno'), 'BR')
   assert.notEqual(initialsOf('Você'), 'VC')

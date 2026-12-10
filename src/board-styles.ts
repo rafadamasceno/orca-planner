@@ -916,16 +916,20 @@ tr[tabindex]:focus-visible,
   gap: 6px;
 }
 
-/* Detail Drawer (Modo Lista) */
+/* Detail Drawer (Modo Lista — overlay ancorado à direita para zero reflow e zero pulo de scroll) */
 .drawer {
-  flex: 0 0 388px;
-  width: 388px;
-  max-width: 100%;
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 25;
+  width: min(400px, 100%);
   min-height: 0;
   display: flex;
   flex-direction: column;
   background: var(--orca-card);
   border-left: 1px solid var(--orca-border);
+  box-shadow: -8px 0 24px rgba(0, 0, 0, 0.22);
   overflow: hidden;
 }
 

@@ -8,3 +8,5 @@ dist/
 coverage/
 *.local.md
 AUDIT.md
+test-results/
+playwright-report/
