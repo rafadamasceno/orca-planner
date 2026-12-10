@@ -255,7 +255,8 @@ test('7. Drag & Drop: cards entre colunas (Bucket, Status, Atribuído a), bloque
   const crossPlanCalls = await page.evaluate(() => window.__orcaMock.requests.filter((r) => r.name === 'task.update'))
   expect(crossPlanCalls.length).toBe(0)
 
-  // 7c. Reordenar card verticalmente dentro de Backlog (p1): arrastar t6 sobre o topo de t3
+  // 7c. Reordenar card verticalmente dentro de Backlog (p1): arrastar t6 sobre o topo de t3 ('8584047174863664185P,')
+  // Em ordem DECRESCENTE do Planner Web, mover para o topo acima de t3 gera '8584047174863664185P, !' (R > t3).
   await page.locator('[data-filter="plan"]').click()
   await page.locator('[data-popover="plan"] [data-value="p1"]').click()
   await page.evaluate(() => window.__orcaMock.clearRequests())
@@ -266,8 +267,10 @@ test('7. Drag & Drop: cards entre colunas (Bucket, Status, Atribuído a), bloque
     targetPosition: { x: 40, y: 4 }
   })
   const reorderCall = await page.evaluate((id) => window.__orcaMock.requests.find((r) => r.name === 'task.update' && r.input.id === id), secondId)
-  expect(typeof reorderCall?.input?.patch?.orderHint).toBe('string')
+  expect(reorderCall?.input?.patch?.orderHint).toBe('8584047174863664185P, !')
   expect(reorderCall?.input?.patch?.bucketId).toBeUndefined()
+  const b1CardsAfter = await page.locator('section.column[data-col-id="bucket:id:b1"] .card').evaluateAll((els) => els.map((e) => e.dataset.taskId))
+  expect(b1CardsAfter[0]).toBe(secondId)
 
   // 7d. Reordenar coluna de bucket: arrastar cabeçalho de Revisão (b3, '85844<') para a esquerda de Backlog (b1, '[3')
   // Em ordem decrescente do Planner Web, mover à esquerda de '[3' gera orderHint '[3 !' (R > '[3').

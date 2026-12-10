@@ -10,9 +10,11 @@ import {
   buildCardDropPatch,
   classifyDueRange,
   compareBucketOrderHint,
+  comparePlannerOrderHint,
   computeBucketColumnOrderHint,
   computeBucketOrderHint,
   computeOrderHint,
+  computePlannerOrderHint,
   dateInputToIso,
   DEFAULT_FILTERS,
   dueLabel,
@@ -90,7 +92,7 @@ const SNAPSHOT: Snapshot = {
       dueDateTime: '2026-12-07T00:00:00Z', // atrasada
       createdDateTime: '2026-12-01T00:00:00Z',
       etag: 'W/"t1"',
-      orderHint: '8585A',
+      orderHint: '[D',
       hasDescription: true,
       checklistItemCount: 3,
       activeChecklistItemCount: 1,
@@ -114,7 +116,7 @@ const SNAPSHOT: Snapshot = {
       dueDateTime: '2026-12-09T00:00:00Z', // hoje
       createdDateTime: null,
       etag: 'W/"t2"',
-      orderHint: '8584A',
+      orderHint: '[D',
       assignedToMe: false,
       assigneeCount: 0,
       assigneeIds: []
@@ -146,7 +148,7 @@ const SNAPSHOT: Snapshot = {
       dueDateTime: '2026-12-18T00:00:00Z', // próxima semana
       createdDateTime: null,
       etag: 'W/"t4"',
-      orderHint: '8584B',
+      orderHint: '8584047174863664185P,',
       assignedToMe: false,
       assigneeCount: 1,
       assigneeIds: ['u-bruno'],
@@ -225,10 +227,11 @@ test('agrupamento por Bucket preserva orderHint de buckets e cards, mantém buck
     ]
   )
 
-  // Respeita orderHint quando t4 vier antes de t2 dentro do mesmo bucket.
+  // Em ordem DECRESCENTE do Planner Web, '[D' > '8584047174863664185P,' -> t2 fica no topo e t4 abaixo.
+  // Quando t4 recebe um orderHint maior ('[E'), passa para o topo acima de t2.
   const reorderedSnap: Snapshot = {
     ...SNAPSHOT,
-    tasks: SNAPSHOT.tasks.map((t) => (t.id === 't4' ? { ...t, orderHint: '8583' } : t))
+    tasks: SNAPSHOT.tasks.map((t) => (t.id === 't4' ? { ...t, orderHint: '[E' } : t))
   }
   const cols2 = buildBoardColumns(reorderedSnap, filterBoardTasks(reorderedSnap, filters, NOW), 'bucket', filters)
   assert.deepEqual(cols2[0].openTasks.map((t) => t.id), ['t4', 't2'])
@@ -442,10 +445,14 @@ test('hydrateBoardPrefs e serializeBoardPrefs preservam preferências válidas e
 })
 
 test('computeOrderHint, buildCardDropPatch e computeBucketColumnOrderHint cobrem drag-and-drop completo', () => {
-  assert.equal(computeOrderHint('', ''), ' !')
-  assert.equal(computeOrderHint('', '8585'), ' 8585!')
-  assert.equal(computeOrderHint('8584', ''), '8584 !')
-  assert.equal(computeOrderHint('8584', '8585'), '8584 8585!')
+  // Ordem DECRESCENTE unificada (paridade exata com Planner Web para buckets e cards):
+  // Valores reais observados no Graph: '[D' (topo) > '8584047174863664185P,' (baixo).
+  assert.equal(comparePlannerOrderHint('[D', '8584047174863664185P,') < 0, true)
+  assert.equal(computePlannerOrderHint('', ''), ' !')
+  assert.equal(computePlannerOrderHint('', '[D'), '[D !')
+  assert.equal(computePlannerOrderHint('8584047174863664185P,', ''), ' 8584047174863664185P,!')
+  assert.equal(computePlannerOrderHint('[D', '8584047174863664185P,'), '8584047174863664185P, [D!')
+  assert.equal(computeOrderHint('', '[D'), '[D !')
 
   const filters: BoardFilters = { ...DEFAULT_FILTERS, status: 'all' }
   const allTasks = filterBoardTasks(SNAPSHOT, filters, NOW)
@@ -453,15 +460,24 @@ test('computeOrderHint, buildCardDropPatch e computeBucketColumnOrderHint cobrem
   const statusCols = buildBoardColumns(SNAPSHOT, allTasks, 'status', filters)
   const assigneeCols = buildBoardColumns(SNAPSHOT, allTasks, 'assignee', filters)
 
-  // Mover t2 (p1/b1) para Em progresso (p1/b2) antes de t1
-  const moveBucket = buildCardDropPatch({
+  // Mover t2 (p1/b1) para Em progresso (p1/b2) no topo, antes de t1 ('[D') -> gera R > '[D'
+  const moveBucketTop = buildCardDropPatch({
     task: SNAPSHOT.tasks[1],
     targetColumn: bucketCols.find((c) => c.bucketId === 'b2')!,
     sourceColumnId: 'bucket:id:b1',
     targetIndex: 0,
     snapshot: SNAPSHOT
   })
-  assert.deepEqual(moveBucket, { patch: { bucketId: 'b2', orderHint: ' 8585A!' } })
+  assert.deepEqual(moveBucketTop, { patch: { bucketId: 'b2', orderHint: '[D !' } })
+
+  // Mover t2 (p1/b1) para o fundo de Em progresso (p1/b2), depois de t1 ('[D') -> gera R < '[D'
+  const moveBucketBottom = buildCardDropPatch({
+    task: SNAPSHOT.tasks[1],
+    targetColumn: bucketCols.find((c) => c.bucketId === 'b2')!,
+    sourceColumnId: 'bucket:id:b1',
+    snapshot: SNAPSHOT
+  })
+  assert.deepEqual(moveBucketBottom, { patch: { bucketId: 'b2', orderHint: ' [D!' } })
 
   // Bloqueia mover card de p1 para bucket de p2
   const crossPlan = buildCardDropPatch({
@@ -472,15 +488,25 @@ test('computeOrderHint, buildCardDropPatch e computeBucketColumnOrderHint cobrem
   })
   assert.ok(crossPlan && 'error' in crossPlan)
 
-  // Reordenar t4 antes de t2 dentro do mesmo bucket b1
-  const reorderSameBucket = buildCardDropPatch({
+  // Reordenar t4 ('8584047174863664185P,') para o topo antes de t2 ('[D') dentro do mesmo bucket b1
+  const reorderSameBucketTop = buildCardDropPatch({
     task: SNAPSHOT.tasks[3],
     targetColumn: bucketCols.find((c) => c.bucketId === 'b1')!,
     sourceColumnId: 'bucket:id:b1',
     targetIndex: 0,
     snapshot: SNAPSHOT
   })
-  assert.deepEqual(reorderSameBucket, { patch: { orderHint: ' 8584A!' } })
+  assert.deepEqual(reorderSameBucketTop, { patch: { orderHint: '[D !' } })
+
+  // Reordenar t2 ('[D') para o fundo depois de t4 ('8584047174863664185P,') dentro do mesmo bucket b1
+  const reorderSameBucketBottom = buildCardDropPatch({
+    task: SNAPSHOT.tasks[1],
+    targetColumn: bucketCols.find((c) => c.bucketId === 'b1')!,
+    sourceColumnId: 'bucket:id:b1',
+    targetIndex: 1,
+    snapshot: SNAPSHOT
+  })
+  assert.deepEqual(reorderSameBucketBottom, { patch: { orderHint: ' 8584047174863664185P,!' } })
 
   // Arrastar t2 (Não iniciada) para Em andamento
   const moveStatus = buildCardDropPatch({
