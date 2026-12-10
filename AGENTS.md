@@ -4,7 +4,7 @@ Guidelines for coding agents working in this repository.
 
 ## Project overview
 
-`orca-planner` is a `trusted-worker` plugin for Orca that displays Microsoft Planner tasks assigned to the signed-in user in the Orca sidebar via Microsoft Graph.
+`orca-planner` is a `trusted-worker` plugin for Orca that displays and edits Microsoft Planner tasks in both the Orca sidebar panel and a fullscreen interactive dashboard (`Quadro do Planner`) via Microsoft Graph.
 
 - **Architecture and setup:** see `README.md`.
 - **Panel ↔ Worker contract:** defined once in `src/protocol.ts` via `declare module 'orca'`.
@@ -15,6 +15,7 @@ Guidelines for coding agents working in this repository.
 |---|---|---|
 | **1. Read-Only** | Delegated Entra sign-in (PKCE), `Tasks.Read` + `offline_access`, `GET`-only Graph client, "My Tasks" sidebar panel, search/filters & on-demand read-only details, local cache, offline/429 fallback, `roster` plan support | Live-validated & published (v0.1.1) |
 | **2. Editing** | Upgrade scope to `Tasks.ReadWrite`; move buckets, update progress, priority, title, due date, description, and checklist using ETag (`If-Match`) optimistic concurrency with explicit `409 Conflict` and `412 Precondition Failed` handling | Live-validated & published (v0.2.0) |
+| **2.5. Interactive Dashboard** | Fullscreen `Quadro do Planner` (`Quadro` + `Lista`), Planner-style edit modal & drawer, in-memory member names & 48×48 photos (`User.ReadBasic.All`), drag-and-drop synced via `bucketTaskBoardFormat` & bucket ETag, persisted preferences, send-to-sidebar, and Playwright E2E suite | Live-validated & published (v0.3.0) |
 | **3. Agents & CLI** | Agnostic local CLI (`planner list/show`); human-in-the-loop approval for any write operation; strict isolation from privileged agents | Planned |
 
 ## Architecture & security rules
@@ -31,9 +32,11 @@ Guidelines for coding agents working in this repository.
 Run all checks below before considering any task complete:
 
 ```sh
+orca plugin validate . --json
 npm run typecheck
 orca plugin test . --json
 orca plugin check . --json
+npm run test:e2e
 ```
 
 Do not pass `--approve` to Orca plugin loading commands unless explicitly requested by the user.

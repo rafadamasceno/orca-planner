@@ -6,10 +6,10 @@
 
 <a id="en-us"></a>
 
-Your Microsoft Planner tasks in the [Orca](https://orca.dev) sidebar, powered by Microsoft Graph.
+Your Microsoft Planner tasks in the [Orca](https://orca.dev) sidebar and interactive fullscreen dashboard, powered by Microsoft Graph.
 
-> **Status: Active Development — Phase 2 (Editing) Live-Validated & Published (`v0.2.0`)**
-> Phase 2 (`v0.2.0`) is verified end-to-end against Microsoft Entra and Microsoft Graph: delegated `Tasks.ReadWrite` + `offline_access`, incremental task editing (status, bucket including empty/newly created buckets via on-demand `plan.buckets`, priority, title, due date, description, and interactive checklist), `If-Match` ETag optimistic concurrency with explicit `409`/`412` conflict recovery, zero-network automated tests (`43/43` passing), and Orca visual checks (`fresh` and `cached`).
+> **Status: Active Development — Interactive Fullscreen Dashboard & Editing Live-Validated & Published (`v0.3.0`)**
+> `v0.3.0` is verified end-to-end against Microsoft Entra and Microsoft Graph: sidebar panel + fullscreen interactive dashboard (`Quadro` and `Lista`), delegated `Tasks.ReadWrite` + `User.ReadBasic.All` + `offline_access`, Planner-style modal & inline editing, drag-and-drop across/within columns synced via `bucketTaskBoardFormat` and `If-Match` ETag (`409`/`412` conflict recovery), in-memory member names and 48×48 photos, persisted view/filter preferences, zero-network unit tests (`62/62` passing), Playwright E2E suite (`9/9` passing), and Orca checks (`panels` + `editors`).
 
 ---
 
@@ -35,9 +35,9 @@ Sidebar Panel (src/panel.tsx) & Fullscreen Dashboard (src/board.ts) — zero net
    ▼
 Trusted Worker (src/worker.ts — Node.js)
    ├── src/auth.ts   ──►  login.microsoftonline.com  (OAuth 2.0 + PKCE S256, local loopback)
-   ├── src/graph.ts  ──►  graph.microsoft.com/v1.0   (/me/planner/plans, /tasks, /buckets, /details, /me, /users/{id})
+   ├── src/graph.ts  ──►  graph.microsoft.com/v1.0   (/me/planner/plans, /tasks, /buckets, /details, /bucketTaskBoardFormat, /me, /users/{id})
    ├── secrets:own   ──►  encrypted OAuth tokens (OS keyring, in-memory fallback)
-   └── storage:own   ──►  local snapshot cache (without colleague names) + hidden plan preferences
+   └── storage:own   ──►  local snapshot cache (stripped of names/photos) + hidden plans + board prefs
 ```
 
 ### Key Design Decisions
@@ -88,11 +88,12 @@ Create a single-tenant public client app registration once in the Microsoft Entr
 ### Commands
 
 ```sh
-npm install                       # installs only typescript and @types/node
+npm install                       # installs devDependencies only (zero runtime dependencies)
 orca plugin validate . --json     # validates orca-plugin.json against the Orca v2 schema
 npm run typecheck                 # TypeScript strict check (requires .orca/types via `orca plugin types`)
-orca plugin test . --json         # runs panel and worker tests with mocked fetch (zero network)
-orca plugin check . --json        # validates manifest and renders panel scenarios (src/panel.check.ts)
+orca plugin test . --json         # runs board, panel, and worker tests with mocked fetch (zero network)
+orca plugin check . --json        # validates manifest, panels (src/panel.check.ts), and isolated editor
+npm run test:e2e                  # runs Playwright E2E suite against the isolated fullscreen dashboard
 orca plugin dev load . --json     # loads the plugin in Orca (prompts for trusted-worker approval)
 orca plugin open local.planner --panel planner
 ```
@@ -119,6 +120,7 @@ orca plugin open local.planner --panel planner
 |---|---|---|
 | **1. Read-Only** | Delegated Entra PKCE login, `Tasks.Read` + `GET`-only Graph client, "My Tasks" sidebar panel, search/filters & on-demand read-only details, plan toggles, `roster` plan support, local cache & offline/429 fallback, offline unit/visual tests | **Live-validated & published (`v0.1.1`)** — verified end-to-end against Entra & Graph |
 | **2. Editing** | Upgrade to `Tasks.ReadWrite`; update progress, priority, bucket, title, due date, description, and checklist using ETag (`If-Match`) optimistic concurrency with explicit `409 Conflict` and `412 Precondition Failed` recovery | **Live-validated & published (`v0.2.0`)** — verified end-to-end against Entra & Graph |
+| **2.5. Interactive Dashboard** | Fullscreen `Quadro do Planner` (`Quadro` + `Lista`), Planner-style edit modal & list drawer, member names & 48×48 photos (`User.ReadBasic.All` in memory), drag-and-drop synced via `bucketTaskBoardFormat` & `buckets` ETag, persisted prefs, send-to-sidebar action, and Playwright E2E suite | **Live-validated & published (`v0.3.0`)** — verified end-to-end against Entra & Graph |
 | **3. Agents & CLI** | Agnostic local CLI (`planner list`, `planner show`); strict isolation from privileged agents; mandatory human-in-the-loop approval before any write action | Planned |
 
 ---
@@ -139,10 +141,10 @@ orca plugin open local.planner --panel planner
 
 [Voltar para English (en-US)](#en-us)
 
-Suas tarefas do Microsoft Planner na barra lateral do [Orca](https://orca.dev), via Microsoft Graph.
+Suas tarefas do Microsoft Planner na barra lateral e no dashboard interativo em tela cheia do [Orca](https://orca.dev), via Microsoft Graph.
 
-> **Status: Desenvolvimento ativo — Fase 2 (Edição) validada ao vivo e publicada (`v0.2.0`)**
-> A Fase 2 (`v0.2.0`) está validada ponta a ponta no Microsoft Entra e no Microsoft Graph: escopo delegado `Tasks.ReadWrite` + `offline_access`, edição incremental de cards (status, bucket incluindo buckets novos/vazios via `plan.buckets` sob demanda, prioridade, título, prazo, descrição e checklist interativo), concorrência otimista por ETag (`If-Match`) com recuperação explícita em `409`/`412`, testes automatizados sem rede (`43/43` passando) e checagens visuais no Orca (`fresh` e `cached`).
+> **Status: Desenvolvimento ativo — Dashboard Interativo em Tela Cheia e Edição validados ao vivo e publicados (`v0.3.0`)**
+> A `v0.3.0` está validada ponta a ponta no Microsoft Entra e no Microsoft Graph: painel lateral + dashboard interativo em tela cheia (**Quadro** e **Lista**), escopos delegados `Tasks.ReadWrite` + `User.ReadBasic.All` + `offline_access`, modal estilo Planner web e edição inline, arrastar e soltar entre/dentro de colunas sincronizado via `bucketTaskBoardFormat` e ETag (`If-Match`) com recuperação em `409`/`412`, nomes e fotos 48×48 em memória, preferências persistidas, testes unitários sem rede (`62/62` passando), suíte Playwright E2E (`9/9` passando) e checagens no Orca (`panels` + `editors`).
 
 ### Problema e escopo
 
@@ -164,9 +166,9 @@ Painel lateral (src/panel.tsx) e Dashboard em tela cheia (src/board.ts) — zero
    ▼
 Trusted Worker (src/worker.ts — Node.js)
    ├── src/auth.ts   ──►  login.microsoftonline.com  (OAuth 2.0 + PKCE S256, loopback local)
-   ├── src/graph.ts  ──►  graph.microsoft.com/v1.0   (/me/planner/plans, /tasks, /buckets, /details, /me, /users/{id})
+   ├── src/graph.ts  ──►  graph.microsoft.com/v1.0   (/me/planner/plans, /tasks, /buckets, /details, /bucketTaskBoardFormat, /me, /users/{id})
    ├── secrets:own   ──►  tokens OAuth cifrados (chaveiro do SO, fallback em memória)
-   └── storage:own   ──►  cache local do último snapshot (sem nomes de colegas) + planos ocultos
+   └── storage:own   ──►  cache local do último snapshot (sem nomes/fotos) + planos ocultos + preferências do dashboard
 ```
 
 #### Principais decisões de design
@@ -213,11 +215,12 @@ Crie um registro de aplicativo cliente público de locatário único (*single-te
 #### Comandos
 
 ```sh
-npm install                       # instala apenas typescript e @types/node
+npm install                       # instala apenas devDependencies (zero dependências de runtime)
 orca plugin validate . --json     # valida o orca-plugin.json contra o schema v2 do Orca
 npm run typecheck                 # checagem estrita TypeScript (requer .orca/types via `orca plugin types`)
-orca plugin test . --json         # executa testes de painel e worker com fetch simulado (zero rede)
-orca plugin check . --json        # valida o manifesto e renderiza os cenários do painel (src/panel.check.ts)
+orca plugin test . --json         # executa testes de dashboard, painel e worker com fetch simulado (zero rede)
+orca plugin check . --json        # valida manifesto, cenários do painel (src/panel.check.ts) e editor isolado
+npm run test:e2e                  # executa a suíte Playwright E2E no dashboard em tela cheia isolado
 orca plugin dev load . --json     # carrega o plugin no Orca (solicita aprovação de trusted-worker)
 orca plugin open local.planner --panel planner
 ```
@@ -240,6 +243,7 @@ orca plugin open local.planner --panel planner
 |---|---|---|
 | **1. Somente leitura** | Login delegado no Entra com PKCE, cliente Graph `Tasks.Read` + apenas `GET`, painel lateral "Meus cards", busca/filtros e detalhes sob demanda, alternância de planos, suporte a planos `roster`, cache local e fallback offline/429, testes unitários e visuais sem rede | **Validada ao vivo e publicada (`v0.1.1`)** — verificada ponta a ponta no Entra e no Graph |
 | **2. Edição** | Evolução para `Tasks.ReadWrite`; atualizar progresso, prioridade, bucket, título, prazo, descrição e checklist usando concorrência otimista via ETag (`If-Match`) com tratamento explícito de `409 Conflict` e `412 Precondition Failed` | **Validada ao vivo e publicada (`v0.2.0`)** — verificada ponta a ponta no Entra e no Graph |
+| **2.5. Dashboard Interativo** | `Quadro do Planner` em tela cheia (**Quadro** + **Lista**), modal de edição estilo Planner web e drawer lateral, nomes reais e fotos 48×48 (`User.ReadBasic.All` em memória), arrastar e soltar sincronizado via `bucketTaskBoardFormat` e ETag de buckets, preferências persistidas, envio para sidebar e suíte Playwright E2E | **Validada ao vivo e publicada (`v0.3.0`)** — verificada ponta a ponta no Entra e no Graph |
 | **3. Agentes e CLI** | CLI local agnóstica (`planner list`, `planner show`); isolamento estrito de agentes privilegiados; aprovação humana obrigatória antes de qualquer ação de escrita | Planejada |
 
 ### Licença
