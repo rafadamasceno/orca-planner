@@ -9,7 +9,9 @@ import {
   buildBoardColumns,
   buildCardDropPatch,
   classifyDueRange,
+  compareBucketOrderHint,
   computeBucketColumnOrderHint,
+  computeBucketOrderHint,
   computeOrderHint,
   dateInputToIso,
   DEFAULT_FILTERS,
@@ -70,9 +72,9 @@ const SNAPSHOT: Snapshot = {
     }
   ],
   buckets: [
-    { id: 'b1', planId: 'p1', name: 'Backlog', orderHint: '8584', etag: 'W/"b1"' },
-    { id: 'b2', planId: 'p1', name: 'Em progresso', orderHint: '8585', etag: 'W/"b2"' },
-    { id: 'b3', planId: 'p1', name: 'Revisão vazia', orderHint: '8586', etag: 'W/"b3"' },
+    { id: 'b1', planId: 'p1', name: 'Backlog', orderHint: '[3', etag: 'W/"b1"' },
+    { id: 'b2', planId: 'p1', name: 'Em progresso', orderHint: '8584851907224350617Pe', etag: 'W/"b2"' },
+    { id: 'b3', planId: 'p1', name: 'Revisão vazia', orderHint: '85844<', etag: 'W/"b3"' },
     { id: 'b4', planId: 'p2', name: 'Ações da reunião', orderHint: '8585', etag: 'W/"b4"' }
   ],
   tasks: [
@@ -256,6 +258,53 @@ test('agrupamento por Atribuído a exibe nome real + badge Você, fotos, duplica
   assert.deepEqual(
     reorderedCols.map((c) => c.id),
     customOrder
+  )
+})
+
+test('Atribuído a oculta colunas vazias do usuário e de Não atribuídas (paridade com Planner Web)', () => {
+  const personalSnap: Snapshot = {
+    ...SNAPSHOT,
+    plans: [{ id: 'p-personal', title: 'Pessoal', container: 'group', mine: 0, total: 1, shown: true }],
+    buckets: [{ id: 'bp', planId: 'p-personal', name: 'A fazer', orderHint: '[3' }],
+    tasks: [
+      {
+        id: 'tp1',
+        title: 'Card pessoal sem responsável',
+        planId: 'p-personal',
+        bucketId: 'bp',
+        bucketName: 'A fazer',
+        percentComplete: 0,
+        priority: 5,
+        dueDateTime: null,
+        createdDateTime: null,
+        assignedToMe: false,
+        assigneeCount: 0,
+        assigneeIds: []
+      }
+    ]
+  }
+
+  // Padrão (all): mostra apenas Não atribuídas, sem criar coluna vazia do usuário logado.
+  const defaultCols = buildBoardColumns(personalSnap, personalSnap.tasks, 'assignee', DEFAULT_FILTERS)
+  assert.deepEqual(
+    defaultCols.map((c) => c.id),
+    ['assignee:unassigned']
+  )
+
+  // Quando o usuário filtra explicitamente por "Só meus", a coluna assignee:me aparece.
+  const mineOnlyFilters: BoardFilters = { ...DEFAULT_FILTERS, assignee: 'mine' }
+  const mineCols = buildBoardColumns(personalSnap, [], 'assignee', mineOnlyFilters)
+  assert.deepEqual(
+    mineCols.map((c) => c.id),
+    ['assignee:me']
+  )
+
+  // Quando não há cards sem responsável, Não atribuídas fica oculta (exceto se filtrada explicitamente).
+  const onlyAssigned = SNAPSHOT.tasks.filter((t) => t.id === 't1')
+  const assignedCols = buildBoardColumns(SNAPSHOT, onlyAssigned, 'assignee', DEFAULT_FILTERS)
+  assert.deepEqual(
+    assignedCols.map((c) => c.id),
+    ['assignee:me', 'assignee:u-ana']
   )
 })
 
@@ -458,10 +507,20 @@ test('computeOrderHint, buildCardDropPatch e computeBucketColumnOrderHint cobrem
   })
   assert.deepEqual(unassign, { patch: { assignments: { 'u-bruno': null } } })
 
-  // Reordenar coluna de bucket b3 antes de b1 no plano p1
+  // Reordenar coluna de bucket com valores reais do Planner Web (ordem DECRESCENTE: [3 -> 8584851907224350617Pe -> 85844<)
   const p1Buckets = SNAPSHOT.buckets!.filter((b) => b.planId === 'p1')
-  assert.equal(computeBucketColumnOrderHint(p1Buckets, 'b3', 'b1', false), ' 8584!')
-  assert.equal(computeBucketColumnOrderHint(p1Buckets, 'b1', 'b2', true), '8585 8586!')
+  assert.equal(compareBucketOrderHint('[3', '8584851907224350617Pe') < 0, true)
+  assert.equal(compareBucketOrderHint('8584851907224350617Pe', '85844<') < 0, true)
+  assert.equal(computeBucketOrderHint('', '[3'), '[3 !')
+  assert.equal(computeBucketOrderHint('85844<', ''), ' 85844<!')
+  assert.equal(computeBucketOrderHint('[3', '85844<'), '85844< [3!')
+
+  // b3 (85844<) movido para antes de b1 ([3) -> esquerda de [3 -> "[3 !"
+  assert.equal(computeBucketColumnOrderHint(p1Buckets, 'b3', 'b1', false), '[3 !')
+  // b1 ([3) movido para depois de b3 (85844<) -> direita de 85844< -> " 85844<!"
+  assert.equal(computeBucketColumnOrderHint(p1Buckets, 'b1', 'b3', true), ' 85844<!')
+  // b2 (meio) movido para depois de b3 ou b1 movido entre b2 e b3 -> "85844< 8584851907224350617Pe!"
+  assert.equal(computeBucketColumnOrderHint(p1Buckets, 'b1', 'b2', true), '85844< 8584851907224350617Pe!')
   assert.deepEqual(reorderIdList(['a', 'b', 'c'], 'c', 'a', false), ['c', 'a', 'b'])
 })
 

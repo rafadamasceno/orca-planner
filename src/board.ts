@@ -23,6 +23,7 @@ import {
   categoryColor,
   categoryLabel,
   checklistProgress,
+  compareBucketOrderHint,
   computeBucketColumnOrderHint,
   dateInputToIso,
   DEFAULT_FILTERS,
@@ -792,13 +793,13 @@ function mountBoard(): void {
     for (const p of state.snapshot.plans) {
       const list = byPlan.get(p.id)
       if (list) {
-        list.sort((a, b) => (a.orderHint < b.orderHint ? -1 : a.orderHint > b.orderHint ? 1 : a.name.localeCompare(b.name, 'pt-BR')))
+        list.sort((a, b) => compareBucketOrderHint(a.orderHint, b.orderHint) || a.name.localeCompare(b.name, 'pt-BR') || a.id.localeCompare(b.id))
         ordered.push(...list)
         byPlan.delete(p.id)
       }
     }
     for (const list of byPlan.values()) {
-      list.sort((a, b) => (a.orderHint < b.orderHint ? -1 : a.orderHint > b.orderHint ? 1 : a.name.localeCompare(b.name, 'pt-BR')))
+      list.sort((a, b) => compareBucketOrderHint(a.orderHint, b.orderHint) || a.name.localeCompare(b.name, 'pt-BR') || a.id.localeCompare(b.id))
       ordered.push(...list)
     }
     state.snapshot = { ...state.snapshot, buckets: ordered }

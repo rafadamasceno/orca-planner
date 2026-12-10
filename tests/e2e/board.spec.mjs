@@ -266,14 +266,15 @@ test('7. Drag & Drop: cards entre colunas (Bucket, Status, Atribuído a), bloque
   expect(typeof reorderCall?.input?.patch?.orderHint).toBe('string')
   expect(reorderCall?.input?.patch?.bucketId).toBeUndefined()
 
-  // 7d. Reordenar coluna de bucket: arrastar cabeçalho de Revisão (b3) sobre o lado esquerdo de Backlog (b1)
+  // 7d. Reordenar coluna de bucket: arrastar cabeçalho de Revisão (b3, '85844<') para a esquerda de Backlog (b1, '[3')
+  // Em ordem decrescente do Planner Web, mover à esquerda de '[3' gera orderHint '[3 !' (R > '[3').
   await page.evaluate(() => window.__orcaMock.clearRequests())
   const b3Header = page.locator('section.column[data-col-id="bucket:id:b3"] .column-header')
   const b1Section = page.locator('section.column[data-col-id="bucket:id:b1"]')
   await b3Header.dragTo(b1Section, { targetPosition: { x: 15, y: 20 } })
   const bucketUpdateCall = await page.evaluate(() => window.__orcaMock.requests.find((r) => r.name === 'bucket.update'))
   expect(bucketUpdateCall?.input?.id).toBe('b3')
-  expect(typeof bucketUpdateCall?.input?.patch?.orderHint).toBe('string')
+  expect(bucketUpdateCall?.input?.patch?.orderHint).toBe('[3 !')
   expect(bucketUpdateCall?.input?.etag).toBeTruthy()
   const colOrderAfter = await page.locator('section.column').evaluateAll((els) => els.map((e) => e.dataset.bucketId))
   expect(colOrderAfter[0]).toBe('b3')

@@ -40,9 +40,9 @@
       }
     ]
     const buckets = [
-      { id: 'b1', planId: 'p1', name: 'Backlog', orderHint: '8584', etag: 'W/"b1-1"' },
-      { id: 'b2', planId: 'p1', name: 'Em progresso', orderHint: '8585', etag: 'W/"b2-1"' },
-      { id: 'b3', planId: 'p1', name: 'Revisão', orderHint: '8586', etag: 'W/"b3-1"' },
+      { id: 'b1', planId: 'p1', name: 'Backlog', orderHint: '[3', etag: 'W/"b1-1"' },
+      { id: 'b2', planId: 'p1', name: 'Em progresso', orderHint: '8584851907224350617Pe', etag: 'W/"b2-1"' },
+      { id: 'b3', planId: 'p1', name: 'Revisão', orderHint: '85844<', etag: 'W/"b3-1"' },
       { id: 'b4', planId: 'p2', name: 'Ações da reunião', orderHint: '8585', etag: 'W/"b4-1"' }
     ]
 
@@ -240,28 +240,36 @@
     return prefs
   }
 
-  function compareOrderHint(a, b) {
+  function compareBucketOrderHint(a, b) {
     if (!a && !b) return 0
     if (!a) return 1
     if (!b) return -1
-    return a < b ? -1 : a > b ? 1 : 0
+    return a > b ? -1 : a < b ? 1 : 0
   }
 
-  /** Normaliza um orderHint estilo Planner (`prev next!`) em string ordenável para o mock. */
+  /**
+   * Simula fielmente a semântica do servidor Graph para `"<A> <B>!"`: gera um `R` com `A < R < B`
+   * em ordem ASCII crescente (portanto em buckets decrescentes, `"<X> !"` fica à esquerda de X e
+   * `" <X>!"` fica à direita de X).
+   */
   function normalizeMockOrderHint(hint, allHints) {
     const trimmed = String(hint ?? '')
     const parts = trimmed.replace(/!$/, '').split(' ')
-    const prev = parts[0] ?? ''
-    const next = parts[1] ?? ''
-    if (!prev && next) {
-      // Antes de `next`: prefixa com caractere menor
-      return `${next.slice(0, -1)}${String.fromCharCode(Math.max(33, next.charCodeAt(next.length - 1) - 1))}Z`
+    const a = parts[0] ?? ''
+    const b = parts[1] ?? ''
+    if (!a && b) {
+      // Gera R < b
+      return `${b.slice(0, -1)}${String.fromCharCode(Math.max(33, b.charCodeAt(b.length - 1) - 1))}Z`
     }
-    if (prev && !next) {
-      return `${prev}z`
+    if (a && !b) {
+      // Gera R > a
+      return `${a}z`
     }
-    if (prev && next) {
-      return `${prev}M`
+    if (a && b) {
+      // Gera a < R < b
+      if (!b.startsWith(a)) return `${a}z`
+      const nextCode = b.charCodeAt(a.length)
+      return `${a}${String.fromCharCode(Math.max(33, nextCode - 1))}Z`
     }
     const max = allHints.reduce((m, h) => (h > m ? h : m), '8584')
     return `${max}z`
@@ -270,7 +278,7 @@
   function sortBuckets() {
     data.snapshot.buckets.sort((a, b) => {
       if (a.planId !== b.planId) return a.planId.localeCompare(b.planId)
-      return compareOrderHint(a.orderHint, b.orderHint) || a.name.localeCompare(b.name, 'pt-BR')
+      return compareBucketOrderHint(a.orderHint, b.orderHint) || a.name.localeCompare(b.name, 'pt-BR')
     })
   }
 

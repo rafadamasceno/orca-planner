@@ -85,12 +85,20 @@ export function extractCategoryDescriptions(raw: any): Record<string, string> {
   return result
 }
 
-/** Comparação ordinal de `orderHint` do Microsoft Planner (string vazia vai para o fim). */
+/** Comparação ordinal crescente de `orderHint` (tarefas e checklist). String vazia vai para o fim. */
 export function compareOrderHint(a: string, b: string): number {
   if (!a && !b) return 0
   if (!a) return 1
   if (!b) return -1
   return a < b ? -1 : a > b ? 1 : 0
+}
+
+/** Comparação ordinal DECRESCENTE de `orderHint` para buckets (paridade com o Microsoft Planner Web). */
+export function compareBucketOrderHint(a: string, b: string): number {
+  if (!a && !b) return 0
+  if (!a) return 1
+  if (!b) return -1
+  return a > b ? -1 : a < b ? 1 : 0
 }
 
 export function shortUserFallback(userId: string): string {
@@ -162,7 +170,7 @@ function mapBucket(b: any, fallbackPlanId: string): PlanBucket {
 
 function sortBucketsForPlan(buckets: PlanBucket[]): PlanBucket[] {
   return [...buckets].sort(
-    (a, b) => compareOrderHint(a.orderHint, b.orderHint) || a.name.localeCompare(b.name, 'pt-BR') || a.id.localeCompare(b.id)
+    (a, b) => compareBucketOrderHint(a.orderHint, b.orderHint) || a.name.localeCompare(b.name, 'pt-BR') || a.id.localeCompare(b.id)
   )
 }
 

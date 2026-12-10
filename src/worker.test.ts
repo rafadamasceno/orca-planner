@@ -1138,12 +1138,13 @@ test('worker plan.buckets traz buckets vazios novos, renomeia cards e preserva o
   ]
   const postsBefore = worker.posts.length
   const returned: any[] = await worker.request('plan.buckets', { planId: 'p1' })
+  // Ordem decrescente de orderHint (paridade com o Microsoft Planner Web).
   assert.deepEqual(
     returned.map((b) => [b.id, b.planId, b.name]),
     [
-      ['b1', 'p1', 'Em execução'],
+      ['b-new', 'p1', 'Teste2'],
       ['b2', 'p1', 'A fazer'],
-      ['b-new', 'p1', 'Teste2']
+      ['b1', 'p1', 'Em execução']
     ]
   )
 
@@ -1359,7 +1360,7 @@ test('worker degrada graciosamente em 403 no /me e /users sem quebrar carga de t
 
 test('worker bucket.update, board.prefs e allowlist HTTP (somente GET e PATCH em tasks/details/buckets)', async () => {
   const seenCalls: { method: string; path: string; ifMatch?: string }[] = []
-  let serverBucket: any = { id: 'b2', planId: 'p1', name: 'A fazer', orderHint: '8586', '@odata.etag': 'W/"bk1"' }
+  let serverBucket: any = { id: 'b2', planId: 'p1', name: 'A fazer', orderHint: '8584', '@odata.etag': 'W/"bk1"' }
   let force409 = false
 
   const fetchImpl: typeof fetch = (async (url: any, init: any) => {
@@ -1400,7 +1401,7 @@ test('worker bucket.update, board.prefs e allowlist HTTP (somente GET e PATCH em
       return new Response('{}', { status: 409 })
     }
     const body = JSON.parse(String(init.body))
-    serverBucket = { ...serverBucket, ...body, orderHint: '8584', '@odata.etag': 'W/"bk2"' }
+    serverBucket = { ...serverBucket, ...body, orderHint: '8586', '@odata.etag': 'W/"bk2"' }
     return new Response(null, { status: 204 })
   }) as any
 
@@ -1425,7 +1426,8 @@ test('worker bucket.update, board.prefs e allowlist HTTP (somente GET e PATCH em
   const worker = await mountWorker({ default: (orca: any) => main.default(orca, { auth, graph, now: () => 700 }), deactivate: main.deactivate } as any, { host })
 
   await worker.request('planner.get', { refresh: true })
-  const moved: any = await worker.request('bucket.update', { id: 'b2', etag: 'W/"bk1"', patch: { orderHint: ' 8585!' } })
+  // Move b2 (orderHint 8584) para a esquerda de b1 (orderHint 8585) usando "8585 !" -> servidor gera R=8586 > 8585.
+  const moved: any = await worker.request('bucket.update', { id: 'b2', etag: 'W/"bk1"', patch: { orderHint: '8585 !' } })
   assert.equal(moved.conflict, undefined)
   assert.equal(moved.bucket.etag, 'W/"bk2"')
   const storedBuckets = (host.data().storage.snapshot as any).buckets
@@ -1435,7 +1437,7 @@ test('worker bucket.update, board.prefs e allowlist HTTP (somente GET e PATCH em
   )
 
   force409 = true
-  const conflictBucket: any = await worker.request('bucket.update', { id: 'b2', etag: 'W/"bk2"', patch: { orderHint: '8585 !' } })
+  const conflictBucket: any = await worker.request('bucket.update', { id: 'b2', etag: 'W/"bk2"', patch: { orderHint: ' 8585!' } })
   assert.equal(conflictBucket.conflict, true)
   assert.equal(conflictBucket.bucket.etag, 'W/"bk3"')
 
@@ -1455,4 +1457,29 @@ test('worker bucket.update, board.prefs e allowlist HTTP (somente GET e PATCH em
 
   assert.ok(seenCalls.some((c) => c.method === 'PATCH' && c.path === '/planner/buckets/b2' && c.ifMatch === 'W/"bk1"'))
   await worker.deactivate()
+})
+
+test('buildSnapshot ordena buckets em ordem DECRESCENTE de orderHint com valores reais do Planner Web', () => {
+  const s = buildSnapshot({
+    plans: [{ id: 'p1', title: 'Platform Team', container: { type: 'group' } }],
+    tasks: [],
+    buckets: {
+      p1: [
+        { id: 'b-right', planId: 'p1', name: 'Direita', orderHint: '85844<' },
+        { id: 'b-left', planId: 'p1', name: 'Esquerda', orderHint: '[3' },
+        { id: 'b-mid', planId: 'p1', name: 'Meio', orderHint: '8584851907224350617Pe' }
+      ]
+    },
+    hidden: [],
+    tenantId: 't',
+    now: 100
+  })
+  assert.deepEqual(
+    (s.buckets ?? []).map((b) => [b.id, b.orderHint]),
+    [
+      ['b-left', '[3'],
+      ['b-mid', '8584851907224350617Pe'],
+      ['b-right', '85844<']
+    ]
+  )
 })

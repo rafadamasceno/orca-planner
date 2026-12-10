@@ -123,7 +123,15 @@ export function compareOrderHint(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0
 }
 
-/** Calcula o orderHint oficial do Microsoft Planner para inserir entre `prevHint` e `nextHint`. */
+/** Comparação ordinal DECRESCENTE de `orderHint` para buckets (paridade com o Microsoft Planner Web). */
+export function compareBucketOrderHint(a: string, b: string): number {
+  if (!a && !b) return 0
+  if (!a) return 1
+  if (!b) return -1
+  return a > b ? -1 : a < b ? 1 : 0
+}
+
+/** Calcula o orderHint oficial do Microsoft Planner para inserir entre `prevHint` e `nextHint` (ordem crescente: tarefas). */
 export function computeOrderHint(prevHint?: string | null, nextHint?: string | null): string {
   const prev = typeof prevHint === 'string' ? prevHint : ''
   const next = typeof nextHint === 'string' ? nextHint : ''
@@ -131,6 +139,19 @@ export function computeOrderHint(prevHint?: string | null, nextHint?: string | n
   if (!prev) return ` ${next}!`
   if (!next) return `${prev} !`
   return `${prev} ${next}!`
+}
+
+/**
+ * Calcula o `orderHint` oficial do Microsoft Planner para posicionar um bucket em ordem DECRESCENTE
+ * (esquerda -> direita). O Graph gera R tal que A < R < B para `"<A> <B>!"`.
+ */
+export function computeBucketOrderHint(prevLeftHint?: string | null, nextRightHint?: string | null): string {
+  const prevLeft = typeof prevLeftHint === 'string' ? prevLeftHint : ''
+  const nextRight = typeof nextRightHint === 'string' ? nextRightHint : ''
+  if (!prevLeft && !nextRight) return ' !'
+  if (!prevLeft) return `${nextRight} !`
+  if (!nextRight) return ` ${prevLeft}!`
+  return `${nextRight} ${prevLeft}!`
 }
 
 export function statusLabel(pct: number): string {
@@ -408,8 +429,16 @@ export function listBucketOptions(snapshot: Snapshot, planId: string): BucketOpt
   const options: BucketOption[] = []
   const seen = new Set<string>()
 
-  for (const b of snapshot.buckets ?? []) {
-    if (!activeIds.has(b.planId)) continue
+  const sortedBuckets = [...(snapshot.buckets ?? [])]
+    .filter((b) => activeIds.has(b.planId))
+    .sort((a, b) => {
+      const pa = activePlans.findIndex((p) => p.id === a.planId)
+      const pb = activePlans.findIndex((p) => p.id === b.planId)
+      if (pa !== pb) return pa - pb
+      return compareBucketOrderHint(a.orderHint, b.orderHint) || a.name.localeCompare(b.name, 'pt-BR') || a.id.localeCompare(b.id)
+    })
+
+  for (const b of sortedBuckets) {
     const value = `id:${b.id}`
     if (seen.has(value)) continue
     seen.add(value)
@@ -661,21 +690,24 @@ export function reorderIdList(ids: string[], draggedId: string, targetId: string
   return next
 }
 
-/** Calcula o novo `orderHint` de um bucket ao arrastá-lo para antes/depois de outro bucket do mesmo plano. */
+/** Calcula o novo `orderHint` de um bucket ao arrastá-lo para antes/depois de outro bucket do mesmo plano (ordem decrescente). */
 export function computeBucketColumnOrderHint(
   planBuckets: PlanBucket[],
   draggedBucketId: string,
   targetBucketId: string,
   placeAfter = false
 ): string | null {
-  const ids = planBuckets.map((b) => b.id)
+  const sorted = [...planBuckets].sort(
+    (a, b) => compareBucketOrderHint(a.orderHint, b.orderHint) || a.name.localeCompare(b.name, 'pt-BR') || a.id.localeCompare(b.id)
+  )
+  const ids = sorted.map((b) => b.id)
   const reordered = reorderIdList(ids, draggedBucketId, targetBucketId, placeAfter)
   if (!reordered) return null
-  const byId = new Map(planBuckets.map((b) => [b.id, b]))
+  const byId = new Map(sorted.map((b) => [b.id, b]))
   const idx = reordered.indexOf(draggedBucketId)
-  const prev = idx > 0 ? byId.get(reordered[idx - 1])?.orderHint : ''
-  const next = idx < reordered.length - 1 ? byId.get(reordered[idx + 1])?.orderHint : ''
-  return computeOrderHint(prev, next)
+  const prevLeft = idx > 0 ? byId.get(reordered[idx - 1])?.orderHint : ''
+  const nextRight = idx < reordered.length - 1 ? byId.get(reordered[idx + 1])?.orderHint : ''
+  return computeBucketOrderHint(prevLeft, nextRight)
 }
 
 /** Monta o `TaskPatch` correspondente ao soltar um card em uma coluna/posição no Quadro. */
@@ -815,7 +847,9 @@ export function buildBoardColumns(
 
     const columns: BoardColumn[] = []
     const filterUserId = filters.assignee.startsWith('user:') ? filters.assignee.slice(5) : null
-    if (filters.assignee !== 'mine' && !filterUserId) {
+    const showUnassigned =
+      filters.assignee !== 'mine' && !filterUserId && (unassigned.length > 0 || filters.assignee === 'unassigned')
+    if (showUnassigned) {
       const split = splitOpenCompleted(unassigned)
       columns.push({
         id: 'assignee:unassigned',
@@ -826,9 +860,11 @@ export function buildBoardColumns(
         totalCount: unassigned.length
       })
     }
+    const filterIsMe = Boolean(snapshot.meId) && filterUserId === snapshot.meId
     const showMe =
       filters.assignee !== 'unassigned' &&
-      (!filterUserId || (Boolean(snapshot.meId) && filterUserId === snapshot.meId))
+      (!filterUserId || filterIsMe) &&
+      (mine.length > 0 || filters.assignee === 'mine' || filterIsMe)
     if (showMe) {
       const split = splitOpenCompleted(mine)
       const meName = snapshot.meDisplayName?.trim()
@@ -872,10 +908,18 @@ export function buildBoardColumns(
     return columns
   }
 
-  // groupBy === 'bucket'
+  // groupBy === 'bucket' (ordena buckets em ordem decrescente de orderHint, paridade Planner Web)
+  const sortedActiveBuckets = [...(snapshot.buckets ?? [])]
+    .filter((b) => activeIds.has(b.planId))
+    .sort((a, b) => {
+      const pa = activePlans.findIndex((p) => p.id === a.planId)
+      const pb = activePlans.findIndex((p) => p.id === b.planId)
+      if (pa !== pb) return pa - pb
+      return compareBucketOrderHint(a.orderHint, b.orderHint) || a.name.localeCompare(b.name, 'pt-BR') || a.id.localeCompare(b.id)
+    })
+
   const bucketMap = new Map<string, { bucket: PlanBucket; tasks: TaskInfo[] }>()
-  for (const b of snapshot.buckets ?? []) {
-    if (!activeIds.has(b.planId)) continue
+  for (const b of sortedActiveBuckets) {
     const key = `id:${b.id}`
     if (filters.bucket !== 'all' && filters.bucket !== key) continue
     if (!bucketMap.has(key)) bucketMap.set(key, { bucket: b, tasks: [] })
