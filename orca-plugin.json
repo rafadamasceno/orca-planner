@@ -4,7 +4,7 @@
   "id": "planner",
   "name": "Planner",
   "version": "0.1.1",
-  "description": "Read your Microsoft Planner tasks in the Orca sidebar via Microsoft Graph (Phase 1: read-only). Delegated Entra sign-in with PKCE; tokens are stored encrypted in plugin secrets.",
+  "description": "View and edit your Microsoft Planner tasks in the Orca sidebar via Microsoft Graph (Tasks.ReadWrite + If-Match ETag concurrency). Delegated Entra sign-in with PKCE; tokens are stored encrypted in plugin secrets.",
   "license": "MIT",
   "author": {
     "name": "Rafa Damasceno",
@@ -56,7 +56,7 @@
       {
         "key": "clientId",
         "title": "Application (client) ID",
-        "description": "Do registro de app no Entra (cliente público, permissão delegada Tasks.Read). A tela Conectar do painel preenche.",
+        "description": "Do registro de app no Entra (cliente público, permissão delegada Tasks.ReadWrite). A tela Conectar do painel preenche.",
         "type": "string",
         "maxLength": 64,
         "placeholder": "00000000-0000-0000-0000-000000000000"

@@ -1,9 +1,9 @@
-// Painel do Planner (fase 1: só leitura). Sem build: o Orca compila o TSX ao carregar.
+// Painel do Planner (fase 2: leitura e edição via Tasks.ReadWrite + If-Match).
+// Sem build: o Orca compila o TSX ao carregar.
 // O painel não acessa a rede; tudo passa pelo worker (src/worker.ts).
 import {
   atom,
   Badge,
-  Box,
   Button,
   Callout,
   Checkbox,
@@ -29,10 +29,11 @@ import {
   Stack,
   Switch,
   Text,
+  Textarea,
   update,
   type PanelContext
 } from 'orca'
-import type { AuthInfo, PlanInfo, Snapshot, TaskDetails, TaskInfo } from './protocol'
+import type { AuthInfo, PlanBucket, PlanInfo, Snapshot, TaskDetails, TaskDetailsPatch, TaskInfo, TaskPatch } from './protocol'
 
 const snap = atom<Snapshot | null>(null)
 const info = atom<AuthInfo | null>(null)
@@ -48,6 +49,14 @@ const assigneeFilter = atom('assigneeFilter', 'mine-or-unassigned', { persist: '
 const query = atom('')
 const selectedTaskId = atom<string | null>(null)
 const detailsById = atom<Record<string, { loading: boolean; data?: TaskDetails; error?: string }>>({})
+const savingTask = atom(false)
+const savingDetails = atom(false)
+const loadingBuckets = atom(false)
+const editNotice = atom<{ tone: 'neutral' | 'success' | 'warning' | 'danger'; text: string } | null>(null)
+const titleDraft = atom('')
+const dueDraft = atom('')
+const descDraft = atom('')
+const newChecklistDraft = atom('')
 
 const PLANNER_WEB = 'https://planner.cloud.microsoft/webui/plan'
 
@@ -138,6 +147,39 @@ export function dueLabel(iso: string | null, now = Date.now()): { text: string; 
   return { text, overdue: d.getTime() < now - 24 * 3600_000 }
 }
 
+/** Verifica se o token conectado já possui Tasks.ReadWrite (Fase 2). */
+export function hasWriteScope(authInfo: AuthInfo | null): boolean {
+  if (!authInfo?.connected) return true
+  return authInfo.scopes
+    .split(/\s+/)
+    .some((s) => s === 'Tasks.ReadWrite' || s.endsWith('/Tasks.ReadWrite'))
+}
+
+/** Formata data ISO para campo AAAA-MM-DD na edição. */
+export function formatDueInput(iso: string | null): string {
+  if (!iso) return ''
+  const match = /^(\d{4}-\d{2}-\d{2})/.exec(iso.trim())
+  if (match) return match[1]
+  const d = new Date(iso)
+  return Number.isNaN(d.getTime()) ? '' : d.toISOString().slice(0, 10)
+}
+
+/** Valida entrada AAAA-MM-DD (ou vazio para remover o prazo). */
+export function parseDueInput(raw: string): { ok: true; iso: string | null } | { ok: false; error: string } {
+  const trimmed = raw.trim()
+  if (!trimmed) return { ok: true, iso: null }
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(trimmed)
+  if (!match) return { ok: false, error: 'Use o formato AAAA-MM-DD (ex.: 2026-12-31) ou deixe vazio.' }
+  const y = Number(match[1])
+  const m = Number(match[2])
+  const d = Number(match[3])
+  const dt = new Date(Date.UTC(y, m - 1, d))
+  if (dt.getUTCFullYear() !== y || dt.getUTCMonth() !== m - 1 || dt.getUTCDate() !== d) {
+    return { ok: false, error: 'Data de vencimento inválida.' }
+  }
+  return { ok: true, iso: `${trimmed}T00:00:00Z` }
+}
+
 /** Ordem dentro de um plano: em andamento, depois não iniciadas, por prazo; concluídas no fim. */
 export function sortTasks(tasks: TaskInfo[]): TaskInfo[] {
   const rank = (t: TaskInfo) => (t.percentComplete >= 100 ? 2 : t.percentComplete > 0 ? 0 : 1)
@@ -177,6 +219,7 @@ async function loadTaskDetails(id: string, refresh = false): Promise<void> {
       ...cur,
       [id]: { loading: false, data }
     }))
+    if (read(selectedTaskId) === id) set(descDraft, data.description)
   } catch (e: any) {
     update(detailsById, (cur) => ({
       ...cur,
@@ -189,9 +232,58 @@ async function loadTaskDetails(id: string, refresh = false): Promise<void> {
   }
 }
 
+function clearEditState(): void {
+  set(savingTask, false)
+  set(savingDetails, false)
+  set(loadingBuckets, false)
+  set(editNotice, null)
+  set(titleDraft, '')
+  set(dueDraft, '')
+  set(descDraft, '')
+  set(newChecklistDraft, '')
+}
+
+async function refreshPlanBuckets(planId: string, opts?: { showError?: boolean }): Promise<void> {
+  if (!planId || read(loadingBuckets)) return
+  set(loadingBuckets, true)
+  try {
+    const planBuckets = await plugin.request('plan.buckets', { planId }, { timeoutMs: 30_000 })
+    const bucketName = new Map(planBuckets.map((b) => [b.id, b.name]))
+    update(snap, (cur) => {
+      if (!cur) return cur
+      const buckets = [...(cur.buckets ?? []).filter((b) => b.planId !== planId), ...planBuckets]
+      const tasks = cur.tasks.map((t) =>
+        t.planId === planId && t.bucketId ? { ...t, bucketName: bucketName.get(t.bucketId) ?? t.bucketName } : t
+      )
+      return { ...cur, buckets, tasks }
+    })
+  } catch (e: any) {
+    if (opts?.showError) {
+      set(editNotice, { tone: 'warning', text: e?.message ?? 'Não deu para atualizar os buckets do plano.' })
+    }
+  } finally {
+    set(loadingBuckets, false)
+  }
+}
+
+async function refreshTaskView(task: TaskInfo): Promise<void> {
+  set(editNotice, null)
+  await Promise.all([loadTaskDetails(task.id, true), refreshPlanBuckets(task.planId, { showError: true })])
+}
+
 function openTask(id: string): void {
-  set(selectedTaskId, id)
+  const currentSnap = read(snap)
+  const task = currentSnap?.tasks.find((t) => t.id === id)
   const entry = read(detailsById)[id]
+  set(selectedTaskId, id)
+  set(editNotice, null)
+  set(titleDraft, task?.title ?? '')
+  set(dueDraft, formatDueInput(task?.dueDateTime ?? null))
+  set(descDraft, entry?.data?.description ?? '')
+  set(newChecklistDraft, '')
+  if (task && (currentSnap?.buckets ?? []).every((b) => b.planId !== task.planId)) {
+    void refreshPlanBuckets(task.planId)
+  }
   if (!entry?.data && !entry?.loading) {
     void loadTaskDetails(id)
   }
@@ -199,6 +291,88 @@ function openTask(id: string): void {
 
 function closeTask(): void {
   set(selectedTaskId, null)
+  clearEditState()
+}
+
+async function saveTaskPatch(taskId: string, patch: TaskPatch): Promise<void> {
+  if (read(savingTask)) return
+  set(savingTask, true)
+  set(editNotice, null)
+  try {
+    const res = await plugin.request('task.update', { id: taskId, patch }, { timeoutMs: 30_000 })
+    update(snap, (cur) => (cur ? { ...cur, tasks: cur.tasks.map((t) => (t.id === taskId ? res.task : t)) } : cur))
+    set(titleDraft, res.task.title)
+    set(dueDraft, formatDueInput(res.task.dueDateTime))
+    set(
+      editNotice,
+      res.conflict
+        ? { tone: 'warning', text: res.message ?? 'O card foi alterado no Planner. Dados mais recentes carregados.' }
+        : { tone: 'success', text: 'Card salvo no Planner.' }
+    )
+  } catch (e: any) {
+    set(editNotice, { tone: 'danger', text: e?.message ?? 'Erro ao salvar alterações do card.' })
+  } finally {
+    set(savingTask, false)
+  }
+}
+
+async function saveDetailsPatch(
+  taskId: string,
+  patch: TaskDetailsPatch,
+  opts?: { clearNewItem?: boolean }
+): Promise<void> {
+  if (read(savingDetails)) return
+  set(savingDetails, true)
+  set(editNotice, null)
+  try {
+    const res = await plugin.request('task.details.update', { id: taskId, patch }, { timeoutMs: 30_000 })
+    update(detailsById, (cur) => ({ ...cur, [taskId]: { loading: false, data: res.details } }))
+    update(snap, (cur) => {
+      if (!cur) return cur
+      const checklistItemCount = res.details.checklist.length
+      const activeChecklistItemCount = res.details.checklist.filter((c) => !c.isChecked).length
+      const hasDescription = res.details.description.length > 0
+      return {
+        ...cur,
+        tasks: cur.tasks.map((t) =>
+          t.id === taskId ? { ...t, hasDescription, checklistItemCount, activeChecklistItemCount } : t
+        )
+      }
+    })
+    if (patch.description !== undefined || res.conflict) set(descDraft, res.details.description)
+    if (opts?.clearNewItem && !res.conflict) set(newChecklistDraft, '')
+    set(
+      editNotice,
+      res.conflict
+        ? { tone: 'warning', text: res.message ?? 'Detalhes alterados no Planner. Dados mais recentes carregados.' }
+        : { tone: 'success', text: 'Detalhes salvos no Planner.' }
+    )
+  } catch (e: any) {
+    set(editNotice, { tone: 'danger', text: e?.message ?? 'Erro ao salvar detalhes do card.' })
+  } finally {
+    set(savingDetails, false)
+  }
+}
+
+async function submitCardForm(task: TaskInfo): Promise<void> {
+  const title = read(titleDraft).trim()
+  if (!title) {
+    set(editNotice, { tone: 'danger', text: 'O título do card não pode ficar em branco.' })
+    return
+  }
+  const due = parseDueInput(read(dueDraft))
+  if (!due.ok) {
+    set(editNotice, { tone: 'danger', text: due.error })
+    return
+  }
+  const patch: TaskPatch = {}
+  if (title !== task.title) patch.title = title
+  if (due.iso !== task.dueDateTime) patch.dueDateTime = due.iso
+  if (Object.keys(patch).length === 0) {
+    set(editNotice, { tone: 'neutral', text: 'Nenhuma alteração pendente no card.' })
+    return
+  }
+  await saveTaskPatch(task.id, patch)
 }
 
 function resetFilters(): void {
@@ -241,6 +415,7 @@ async function disconnect(): Promise<void> {
   set(selectedTaskId, null)
   set(detailsById, {})
   set(query, '')
+  clearEditState()
   await refreshInfo()
 }
 
@@ -274,7 +449,7 @@ function Setup({ s }: { s: Snapshot | null }) {
       <Heading>Conectar ao Planner</Heading>
       {s?.status === 'unauthenticated' ? <Callout tone="warning">{s.message ?? 'Conecte de novo.'}</Callout> : null}
       <Text size="sm">
-        Use um registro de app no Entra do tipo cliente público, com permissão delegada Tasks.Read. Cadastre este endereço de retorno em
+        Use um registro de app no Entra do tipo cliente público, com permissão delegada Tasks.ReadWrite. Cadastre este endereço de retorno em
         "Mobile and desktop applications":
       </Text>
       <Code>{i?.redirectUri ?? 'http://localhost:43120/callback'}</Code>
@@ -297,7 +472,7 @@ function Setup({ s }: { s: Snapshot | null }) {
       </Row>
       {msg ? <Text size="sm" muted>{msg}</Text> : null}
       <Text size="xs" muted>
-        Só leitura: o plugin não altera nenhum card. O token fica cifrado no armazenamento do plugin (Keychain).
+        O token delegado (Tasks.ReadWrite) fica cifrado no armazenamento do plugin (Keychain). As edições usam ETag (If-Match).
       </Text>
     </Stack>
   )
@@ -334,14 +509,25 @@ function PlanGroup({ p, tasks }: { p: PlanInfo; tasks: TaskInfo[] }) {
 function TaskDetail({
   task,
   plan,
+  buckets,
+  snapshotStatus,
   tenantId
 }: {
   task: TaskInfo
   plan: PlanInfo | undefined
+  buckets: PlanBucket[]
+  snapshotStatus: Snapshot['status']
   tenantId: string | null
 }) {
   const detailState = read(detailsById)[task.id]
   const data = detailState?.data
+  const isSavingTask = read(savingTask)
+  const isSavingDetails = read(savingDetails)
+  const notice = read(editNotice)
+  const writeAllowed = hasWriteScope(read(info))
+  const canEdit = snapshotStatus === 'ready' && writeAllowed
+  const taskDisabled = !canEdit || isSavingTask
+  const detailsDisabled = !canEdit || isSavingDetails
   const due = dueLabel(task.dueDateTime)
   const statusTone = task.percentComplete >= 100 ? 'success' : task.percentComplete > 0 ? 'accent' : 'neutral'
   const priorityTone = task.priority === 1 ? 'danger' : task.priority === 3 ? 'warning' : 'neutral'
@@ -361,6 +547,21 @@ function TaskDetail({
     })
   }
 
+  const normalizedStatus = String(task.percentComplete >= 100 ? 100 : task.percentComplete > 0 ? 50 : 0)
+  const normalizedPriority = String(task.priority === 1 || task.priority === 3 || task.priority === 9 ? task.priority : 5)
+  const bucketOptions: { value: string; label: string; disabled?: boolean }[] = buckets.map((b) => ({
+    value: b.id,
+    label: b.name || '(sem nome)'
+  }))
+  if (task.bucketId && !bucketOptions.some((b) => b.value === task.bucketId)) {
+    bucketOptions.unshift({ value: task.bucketId, label: task.bucketName || task.bucketId })
+  }
+  const hasBuckets = bucketOptions.length > 0
+  if (!task.bucketId && hasBuckets) {
+    bucketOptions.unshift({ value: '', label: '(sem bucket)', disabled: true })
+  }
+  const bucketValue = task.bucketId ?? ''
+
   const totalChecklist = data ? data.checklist.length : task.checklistItemCount ?? 0
   const doneChecklist = data ? data.checklist.filter((c) => c.isChecked).length : checklistProgress(task)?.done ?? 0
 
@@ -373,9 +574,9 @@ function TaskDetail({
         <Row gap="xs">
           <IconButton
             icon="refresh"
-            label="Atualizar detalhes"
-            disabled={Boolean(detailState?.loading)}
-            onPress={() => void loadTaskDetails(task.id, true)}
+            label="Atualizar detalhes e buckets"
+            disabled={Boolean(detailState?.loading) || read(loadingBuckets)}
+            onPress={() => void refreshTaskView(task)}
           />
           <Button
             variant="outline"
@@ -387,8 +588,91 @@ function TaskDetail({
           </Button>
         </Row>
       </Row>
+      {!writeAllowed ? (
+        <Callout tone="warning" title="Reconecte para editar">
+          Sua sessão atual tem apenas permissão de leitura (Tasks.Read). Desconecte e conecte novamente para liberar Tasks.ReadWrite.
+        </Callout>
+      ) : null}
+      {snapshotStatus !== 'ready' ? (
+        <Callout tone="warning" title="Modo offline">
+          Edições bloqueadas enquanto a conexão com o Planner não voltar.
+        </Callout>
+      ) : null}
+      {notice ? <Callout tone={notice.tone}>{notice.text}</Callout> : null}
       <Heading level={2}>{task.title}</Heading>
       <KeyValue label="Resumo do card" items={kvItems} />
+      <Separator />
+      <Stack gap="sm">
+        <Heading level={3}>Editar card</Heading>
+        <Row gap="xs" wrap>
+          <Select
+            label="Status"
+            value={normalizedStatus}
+            disabled={taskDisabled}
+            options={[
+              { value: '0', label: 'Não iniciada' },
+              { value: '50', label: 'Em andamento' },
+              { value: '100', label: 'Concluída' }
+            ]}
+            onChange={(v) => {
+              const pct = Number(v) as 0 | 50 | 100
+              if (String(pct) !== normalizedStatus) void saveTaskPatch(task.id, { percentComplete: pct })
+            }}
+          />
+          <Select
+            label="Bucket"
+            value={bucketValue}
+            disabled={taskDisabled || !hasBuckets}
+            options={hasBuckets ? bucketOptions : [{ value: '', label: task.bucketName || '(sem bucket)' }]}
+            onChange={(v) => {
+              if (v && v !== task.bucketId) void saveTaskPatch(task.id, { bucketId: v })
+            }}
+          />
+          <Select
+            label="Prioridade"
+            value={normalizedPriority}
+            disabled={taskDisabled}
+            options={[
+              { value: '1', label: 'Urgente' },
+              { value: '3', label: 'Importante' },
+              { value: '5', label: 'Média' },
+              { value: '9', label: 'Baixa' }
+            ]}
+            onChange={(v) => {
+              const p = Number(v)
+              if (String(p) !== normalizedPriority) void saveTaskPatch(task.id, { priority: p })
+            }}
+          />
+        </Row>
+        <Input
+          label="Título"
+          value={read(titleDraft)}
+          disabled={taskDisabled}
+          onChange={(v) => set(titleDraft, v)}
+        />
+        <Row gap="xs" align="end">
+          <Input
+            label="Prazo (AAAA-MM-DD)"
+            value={read(dueDraft)}
+            placeholder="2026-12-31 ou vazio"
+            disabled={taskDisabled}
+            onChange={(v) => set(dueDraft, v)}
+          />
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={taskDisabled || !read(dueDraft)}
+            onPress={() => set(dueDraft, '')}
+          >
+            Limpar prazo
+          </Button>
+        </Row>
+        <Row gap="xs" align="center">
+          <Button size="sm" icon="check" disabled={taskDisabled} onPress={() => void submitCardForm(task)}>
+            {isSavingTask ? 'Salvando...' : 'Salvar card'}
+          </Button>
+        </Row>
+      </Stack>
       <Separator />
       {detailState?.loading && !data ? <Skeleton shape="text" lines={3} label="Carregando detalhes do card" /> : null}
       {detailState?.error ? (
@@ -407,15 +691,33 @@ function TaskDetail({
         <Stack gap="md">
           <Stack gap="xs">
             <Heading level={3}>Descrição</Heading>
-            {data.description ? (
-              <Box padding="sm" border radius="md" background="muted">
-                <Text size="sm">{data.description}</Text>
-              </Box>
-            ) : (
-              <Text size="sm" muted>
-                Sem descrição.
-              </Text>
-            )}
+            <Textarea
+              label="Descrição"
+              labelHidden
+              value={read(descDraft)}
+              rows={4}
+              placeholder="Adicione notas ou descrição do card..."
+              disabled={detailsDisabled}
+              onChange={(v) => set(descDraft, v)}
+            />
+            <Row justify="between" align="center">
+              <Button
+                size="sm"
+                icon="check"
+                disabled={detailsDisabled}
+                onPress={() => void saveDetailsPatch(task.id, { description: read(descDraft) })}
+              >
+                {isSavingDetails ? 'Salvando...' : 'Salvar descrição'}
+              </Button>
+              <Button
+                size="xs"
+                variant="ghost"
+                disabled={detailsDisabled}
+                onPress={() => set(descDraft, data.description)}
+              >
+                Descartar
+              </Button>
+            </Row>
           </Stack>
           <Stack gap="xs">
             <Row justify="between" align="center">
@@ -427,7 +729,24 @@ function TaskDetail({
             {data.checklist.length > 0 ? (
               <Stack gap="xs">
                 {data.checklist.map((item) => (
-                  <Checkbox key={item.id} label={item.title} checked={item.isChecked} disabled />
+                  <Row key={item.id} justify="between" align="center" gap="xs">
+                    <Checkbox
+                      label={item.title}
+                      checked={item.isChecked}
+                      disabled={detailsDisabled}
+                      onChange={(checked) =>
+                        void saveDetailsPatch(task.id, { checklistItems: [{ id: item.id, isChecked: checked }] })
+                      }
+                    />
+                    <IconButton
+                      icon="delete"
+                      label={`Remover ${item.title}`}
+                      disabled={detailsDisabled}
+                      onPress={() =>
+                        void saveDetailsPatch(task.id, { checklistItems: [{ id: item.id, delete: true }] })
+                      }
+                    />
+                  </Row>
                 ))}
               </Stack>
             ) : (
@@ -435,11 +754,35 @@ function TaskDetail({
                 Nenhum item de checklist.
               </Text>
             )}
+            <Row gap="xs" align="end">
+              <Input
+                label="Novo item do checklist"
+                labelHidden
+                placeholder="Novo item do checklist..."
+                value={read(newChecklistDraft)}
+                disabled={detailsDisabled}
+                onChange={(v) => set(newChecklistDraft, v)}
+              />
+              <Button
+                size="sm"
+                icon="add"
+                disabled={detailsDisabled || !read(newChecklistDraft).trim()}
+                onPress={() =>
+                  void saveDetailsPatch(
+                    task.id,
+                    { addChecklistItem: { title: read(newChecklistDraft).trim(), isChecked: false } },
+                    { clearNewItem: true }
+                  )
+                }
+              >
+                Adicionar
+              </Button>
+            </Row>
           </Stack>
         </Stack>
       ) : null}
       <Text size="xs" muted>
-        Somente leitura (Fase 1). Para editar, abra no Planner.
+        Edições protegidas por ETag (If-Match): conflitos recarregam os dados mais recentes do Planner.
       </Text>
     </Stack>
   )
@@ -586,7 +929,13 @@ export default function Panel() {
           </Button>
         </Stack>
       ) : selectedTask ? (
-        <TaskDetail task={selectedTask} plan={selectedPlan} tenantId={s.tenantId} />
+        <TaskDetail
+          task={selectedTask}
+          plan={selectedPlan}
+          buckets={(s.buckets ?? []).filter((b) => b.planId === selectedTask.planId)}
+          snapshotStatus={s.status}
+          tenantId={s.tenantId}
+        />
       ) : (
         <Board s={s} />
       )}

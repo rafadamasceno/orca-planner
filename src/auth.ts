@@ -10,8 +10,8 @@ import { createHash, randomBytes } from 'node:crypto'
 import { createServer, type Server } from 'node:http'
 import type { AuthInfo, LoginStatus } from './protocol'
 
-/** Fase 1: só leitura. A fase 2 troca para Tasks.ReadWrite. */
-export const SCOPES = ['https://graph.microsoft.com/Tasks.Read', 'offline_access']
+/** Fase 2: leitura e escrita delegada no Planner (sem escopos *.All). */
+export const SCOPES = ['https://graph.microsoft.com/Tasks.ReadWrite', 'offline_access']
 export const DEFAULT_PORT = 43120
 export const TOKENS_KEY = 'entra.tokens'
 
@@ -21,7 +21,7 @@ const GUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
 export class PlannerError extends Error {
   constructor(
-    public code: 'needs-setup' | 'unauthenticated' | 'offline' | 'error' | 'invalid' | 'throttled',
+    public code: 'needs-setup' | 'unauthenticated' | 'offline' | 'error' | 'invalid' | 'throttled' | 'conflict',
     message: string,
     public retryAfterMs?: number
   ) {

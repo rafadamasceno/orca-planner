@@ -17,10 +17,18 @@ export interface PlanInfo {
   shown: boolean
 }
 
+export interface PlanBucket {
+  id: string
+  planId: string
+  name: string
+  orderHint: string
+}
+
 export interface TaskInfo {
   id: string
   title: string
   planId: string
+  bucketId?: string
   bucketName: string
   /** 0 não iniciada, 50 em andamento, 100 concluída. */
   percentComplete: number
@@ -29,6 +37,7 @@ export interface TaskInfo {
   /** ISO 8601, ou null. */
   dueDateTime: string | null
   createdDateTime: string | null
+  etag?: string
   hasDescription?: boolean
   checklistItemCount?: number
   activeChecklistItemCount?: number
@@ -48,6 +57,7 @@ export interface TaskDetails {
   description: string
   checklist: ChecklistItem[]
   fetchedAt: number
+  etag?: string
 }
 
 export interface Snapshot {
@@ -56,7 +66,42 @@ export interface Snapshot {
   fetchedAt: number | null
   tenantId: string | null
   plans: PlanInfo[]
+  buckets?: PlanBucket[]
   tasks: TaskInfo[]
+}
+
+export interface TaskPatch {
+  title?: string
+  percentComplete?: 0 | 50 | 100
+  priority?: number
+  bucketId?: string
+  dueDateTime?: string | null
+}
+
+export interface TaskUpdateResult {
+  task: TaskInfo
+  /** True quando houve conflito (409/412) ou ETag ausente e o estado mais recente foi recarregado. */
+  conflict?: boolean
+  message?: string
+}
+
+export interface ChecklistItemPatch {
+  id: string
+  title?: string
+  isChecked?: boolean
+  delete?: boolean
+}
+
+export interface TaskDetailsPatch {
+  description?: string
+  addChecklistItem?: { title: string; isChecked?: boolean }
+  checklistItems?: ChecklistItemPatch[]
+}
+
+export interface TaskDetailsUpdateResult {
+  details: TaskDetails
+  conflict?: boolean
+  message?: string
 }
 
 export interface AuthInfo {
@@ -77,6 +122,8 @@ declare module 'orca' {
     'planner.get': { input: { refresh?: boolean }; output: Snapshot }
     /** Mostra ou esconde um plano no painel. */
     'plans.set': { input: { id: string; shown: boolean }; output: Snapshot }
+    /** Lê os buckets atuais de um plano no Graph e sincroniza o snapshot local. */
+    'plan.buckets': { input: { planId: string }; output: PlanBucket[] }
     /** Dados da conexão, sem tokens. */
     'auth.info': { output: AuthInfo }
     /** Salva client ID e tenant (quando vierem) e devolve a URL de login. */
@@ -84,8 +131,12 @@ declare module 'orca' {
     'auth.status': { output: LoginStatus }
     /** Deletes tokens stored locally. Does not revoke consent in Entra. */
     'auth.disconnect': { output: Snapshot }
-    /** Lê descrição e checklist de um card sob demanda (somente leitura). */
+    /** Lê descrição e checklist de um card sob demanda. */
     'task.details': { input: { id: string; refresh?: boolean }; output: TaskDetails }
+    /** Atualiza campos do card usando ETag (If-Match) e devolve o estado autoritativo. */
+    'task.update': { input: { id: string; patch: TaskPatch }; output: TaskUpdateResult }
+    /** Atualiza descrição e checklist do card usando o ETag próprio de /details. */
+    'task.details.update': { input: { id: string; patch: TaskDetailsPatch }; output: TaskDetailsUpdateResult }
   }
   interface PluginPanelEvents {
     /** Enviado a cada retrato novo e quando o login termina. */
