@@ -69,9 +69,10 @@ export function createGraph({
     }
     const body: any = await response.json().catch(() => ({}))
     if (!response.ok) {
-      if (response.status === 401) throw new PlannerError('unauthenticated', MESSAGES.unauthenticated)
-      if (response.status === 403) throw new PlannerError('error', 'Sem permissão no Graph (403). Confira se Tasks.Read foi consentida.')
-      throw new PlannerError('error', `Graph ${response.status}: ${body?.error?.message ?? 'erro'}`)
+      if (response.status === 401) throw new PlannerError('unauthenticated', MESSAGES.unauthenticated, undefined, 401)
+      if (response.status === 403)
+        throw new PlannerError('error', 'Sem permissão no Graph (403). Confira se Tasks.Read foi consentida.', undefined, 403)
+      throw new PlannerError('error', `Graph ${response.status}: ${body?.error?.message ?? 'erro'}`, undefined, response.status)
     }
     return body
   }

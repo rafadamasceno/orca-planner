@@ -158,7 +158,10 @@ test('auth monta URL do Entra com PKCE, escopo só leitura e sem client secret',
   const u = new URL(url)
   assert.equal(u.origin + u.pathname, 'https://login.microsoftonline.com/22222222-3333-4444-5555-666666666666/oauth2/v2.0/authorize')
   assert.equal(u.searchParams.get('code_challenge_method'), 'S256')
-  assert.equal(u.searchParams.get('scope'), 'https://graph.microsoft.com/Tasks.Read offline_access')
+  assert.equal(
+    u.searchParams.get('scope'),
+    'https://graph.microsoft.com/Tasks.Read https://graph.microsoft.com/User.ReadBasic.All offline_access'
+  )
   assert.equal(u.searchParams.get('redirect_uri'), 'http://localhost:43120/callback')
   assert.equal(u.searchParams.get('client_secret'), null)
   auth.close()
@@ -256,7 +259,10 @@ test('auth conclui callback PKCE, valida code_verifier, salva tokens e dispara o
       assert.equal(params.get('code'), 'codigo-123')
       assert.equal(params.get('redirect_uri'), 'http://localhost:43120/callback')
       assert.equal(params.get('client_id'), CLIENT_ID)
-      assert.equal(params.get('scope'), 'https://graph.microsoft.com/Tasks.Read offline_access')
+      assert.equal(
+        params.get('scope'),
+        'https://graph.microsoft.com/Tasks.Read https://graph.microsoft.com/User.ReadBasic.All offline_access'
+      )
       const verifier = params.get('code_verifier') ?? ''
       const expected = createHash('sha256').update(verifier).digest('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
       assert.equal(expected, capturedChallenge)
@@ -778,6 +784,230 @@ test('worker pula planos ocultos, tolera falha de tasks de um plano e recarrega 
   assert.equal(reloaded.tasks.length, 5)
   assert.ok(calls.includes('GET /planner/plans/p2/tasks'))
   assert.ok(reloaded.tasks.some((t: any) => t.id === 't5' && t.assignedToMe === false && t.assigneeCount === 0))
+  assert.ok(calls.every((c) => c.startsWith('GET ')))
+  await worker.deactivate()
+})
+
+test('buildSnapshot ordena buckets por orderHint, preserva buckets vazios, extrai assigneeIds e categorias', () => {
+  const s = buildSnapshot({
+    plans: [
+      { id: 'p1', title: 'Platform Team', container: { type: 'group' } },
+      { id: 'p2', title: 'Plano Vazio', container: { type: 'group' } }
+    ],
+    tasks: [
+      {
+        id: 't1',
+        title: 'Task 1',
+        planId: 'p1',
+        bucketId: 'b2',
+        percentComplete: 50,
+        priority: 1,
+        assignments: { 'u-me': { orderHint: ' !' }, 'u-ana': { orderHint: '8585!' } },
+        appliedCategories: { category3: true, category1: true, category2: false }
+      }
+    ],
+    buckets: {
+      p1: [
+        { id: 'b3', planId: 'p1', name: 'Concluído', orderHint: '8586' },
+        { id: 'b1', planId: 'p1', name: 'Backlog vazio', orderHint: '8584' },
+        { id: 'b2', planId: 'p1', name: 'Fazendo', orderHint: '8585' }
+      ],
+      p2: [{ id: 'b4', planId: 'p2', name: 'Sem cards ainda', orderHint: '8585' }]
+    },
+    planDetails: {
+      p1: { categoryDescriptions: { category1: 'Infra', category3: 'Urgência', category4: '' } }
+    },
+    users: { 'u-me': 'Rafa Dev', 'u-ana': 'Ana Silva' },
+    me: { id: 'u-me', displayName: 'Rafa Dev' },
+    hidden: [],
+    tenantId: 'tid',
+    now: 5000
+  })
+
+  assert.deepEqual(
+    (s.buckets ?? []).map((b) => [b.planId, b.id, b.name]),
+    [
+      ['p1', 'b1', 'Backlog vazio'],
+      ['p1', 'b2', 'Fazendo'],
+      ['p1', 'b3', 'Concluído'],
+      ['p2', 'b4', 'Sem cards ainda']
+    ]
+  )
+  assert.deepEqual(s.plans.find((p) => p.id === 'p1')?.categories, { category1: 'Infra', category3: 'Urgência' })
+  const t1 = s.tasks[0]
+  assert.equal(t1.bucketId, 'b2')
+  assert.equal(t1.bucketName, 'Fazendo')
+  assert.deepEqual(t1.assigneeIds, ['u-me', 'u-ana'])
+  assert.deepEqual(t1.assignees, [
+    { id: 'u-me', displayName: 'Rafa Dev', isMe: true },
+    { id: 'u-ana', displayName: 'Ana Silva' }
+  ])
+  assert.deepEqual(t1.appliedCategories, ['category1', 'category3'])
+})
+
+test('worker resolve nomes via User.ReadBasic.All com cache em memória, deduplicação e sem persistir colegas em storage', async () => {
+  const calls: string[] = []
+  const userHits: Record<string, number> = {}
+  const fetchImpl: typeof fetch = (async (url: any, init: any) => {
+    const u = String(url)
+    const path = u.replace('https://graph.microsoft.com/v1.0', '')
+    calls.push(`${init?.method ?? 'GET'} ${path}`)
+    assert.ok(!init?.method || init.method === 'GET', 'somente GET')
+    const json = (v: any) => new Response(JSON.stringify(v), { status: 200, headers: { 'content-type': 'application/json' } })
+    if (path === '/me/planner/plans') return json({ value: [{ id: 'p1', title: 'Time', container: { type: 'group' } }] })
+    if (path === '/me/planner/tasks') {
+      return json({
+        value: [
+          { id: 't1', title: 'Minha tarefa', planId: 'p1', bucketId: 'b1', percentComplete: 0, priority: 5, assignments: { 'u-me': {} } }
+        ]
+      })
+    }
+    if (path === '/planner/plans/p1/tasks') {
+      return json({
+        value: [
+          { id: 't1', title: 'Minha tarefa', planId: 'p1', bucketId: 'b1', percentComplete: 0, priority: 5, assignments: { 'u-me': {}, 'u-ana': {} } },
+          { id: 't2', title: 'Outra da Ana', planId: 'p1', bucketId: 'b1', percentComplete: 50, priority: 3, assignments: { 'u-ana': {} } }
+        ]
+      })
+    }
+    if (path === '/planner/plans/p1/buckets') return json({ value: [{ id: 'b1', planId: 'p1', name: 'Fazendo', orderHint: '8585' }] })
+    if (path === '/planner/plans/p1/details') return json({ categoryDescriptions: { category1: 'Backend' } })
+    if (path.startsWith('/me?')) {
+      userHits['me'] = (userHits['me'] ?? 0) + 1
+      return json({ id: 'u-me', displayName: 'Pessoa Logada' })
+    }
+    if (path.startsWith('/users/u-ana?')) {
+      userHits['u-ana'] = (userHits['u-ana'] ?? 0) + 1
+      return json({ id: 'u-ana', displayName: 'Ana Silva' })
+    }
+    return new Response('{}', { status: 404 })
+  }) as any
+
+  const auth = stubAuth()
+  const graph = createGraph({ auth, fetchImpl })
+  const host = mockHost({ settings: { tenantId: 't' } })
+  const worker = await mountWorker({ default: (orca: any) => main.default(orca, { auth, graph, now: () => 100 }), deactivate: main.deactivate } as any, { host })
+
+  const s1: any = await worker.request('planner.get', { refresh: true })
+  assert.equal(s1.status, 'ready')
+  assert.equal(s1.meId, 'u-me')
+  assert.equal(s1.meDisplayName, 'Pessoa Logada')
+  assert.equal(userHits['me'], 1)
+  assert.equal(userHits['u-ana'], 1)
+  assert.deepEqual(
+    s1.tasks.find((t: any) => t.id === 't1')?.assignees,
+    [
+      { id: 'u-me', displayName: 'Pessoa Logada', isMe: true },
+      { id: 'u-ana', displayName: 'Ana Silva' }
+    ]
+  )
+
+  // Privacidade (ADR-004): nomes de colegas NÃO devem ser gravados em storage:own.
+  const storedSnap: any = host.data().storage.snapshot
+  assert.equal(storedSnap.meDisplayName, undefined)
+  assert.equal(storedSnap.tasks[0].assignees, undefined)
+  assert.deepEqual(storedSnap.tasks[0].assigneeIds, ['u-me', 'u-ana'])
+
+  // Segundo refresh usa cache de perfis em memória (não consulta /me nem /users/u-ana novamente).
+  const s2: any = await worker.request('planner.get', { refresh: true })
+  assert.equal(userHits['me'], 1)
+  assert.equal(userHits['u-ana'], 1)
+  assert.equal(s2.tasks.find((t: any) => t.id === 't2')?.assignees?.[0]?.displayName, 'Ana Silva')
+  assert.ok(calls.every((c) => c.startsWith('GET ')))
+  await worker.deactivate()
+})
+
+test('worker degrada graciosamente quando /users retorna 403 (sem User.ReadBasic.All) usando fallback por ID', async () => {
+  let user403Calls = 0
+  const calls: string[] = []
+  const fetchImpl: typeof fetch = (async (url: any, init: any) => {
+    const u = String(url)
+    const path = u.replace('https://graph.microsoft.com/v1.0', '')
+    calls.push(`${init?.method ?? 'GET'} ${path}`)
+    const json = (v: any) => new Response(JSON.stringify(v), { status: 200, headers: { 'content-type': 'application/json' } })
+    if (path === '/me/planner/plans') return json({ value: [{ id: 'p1', title: 'Time', container: { type: 'group' } }] })
+    if (path === '/me/planner/tasks') {
+      return json({
+        value: [{ id: 't1', title: 'Minha', planId: 'p1', bucketId: 'b1', percentComplete: 0, priority: 5, assignments: { 'me-guid-1234': {} } }]
+      })
+    }
+    if (path === '/planner/plans/p1/tasks') {
+      return json({
+        value: [
+          { id: 't1', title: 'Minha', planId: 'p1', bucketId: 'b1', percentComplete: 0, priority: 5, assignments: { 'me-guid-1234': {} } },
+          { id: 't2', title: 'Colega A', planId: 'p1', bucketId: 'b1', percentComplete: 0, priority: 5, assignments: { 'abcdef12-3456-7890': {} } },
+          { id: 't3', title: 'Colega B', planId: 'p1', bucketId: 'b1', percentComplete: 0, priority: 5, assignments: { '99887766-5544-3322': {} } }
+        ]
+      })
+    }
+    if (path === '/planner/plans/p1/buckets') return json({ value: [{ id: 'b1', planId: 'p1', name: 'A fazer', orderHint: '8585' }] })
+    if (path.startsWith('/me?') || path.startsWith('/users/')) {
+      user403Calls++
+      return new Response(JSON.stringify({ error: { code: 'Authorization_RequestDenied' } }), {
+        status: 403,
+        headers: { 'content-type': 'application/json' }
+      })
+    }
+    return new Response('{}', { status: 404 })
+  }) as any
+
+  const auth = stubAuth()
+  const graph = createGraph({ auth, fetchImpl })
+  const host = mockHost({ settings: { tenantId: 't' } })
+  const worker = await mountWorker({ default: (orca: any) => main.default(orca, { auth, graph, now: () => 200 }), deactivate: main.deactivate } as any, { host })
+
+  const s: any = await worker.request('planner.get', { refresh: true })
+  assert.equal(s.status, 'ready')
+  assert.equal(s.tasks.length, 3)
+  // Para imediatamente no primeiro 403 sem bombardear /users/{id}.
+  assert.equal(user403Calls, 1)
+  // Infere meId pela tarefa atribuída apenas ao usuário logado.
+  assert.equal(s.meId, 'me-guid-1234')
+  assert.equal(s.tasks.find((t: any) => t.id === 't1')?.assignees?.[0]?.displayName, 'Você')
+  assert.equal(s.tasks.find((t: any) => t.id === 't2')?.assignees?.[0]?.displayName, 'Usuário abcdef12')
+  assert.ok(calls.every((c) => c.startsWith('GET ')))
+  await worker.deactivate()
+})
+
+test('worker preserva buckets em cache quando /planner/plans/{id}/buckets retorna 429 após carga válida', async () => {
+  let throttleBuckets = false
+  const calls: string[] = []
+  const baseFetch = fakeGraphFetch(calls)
+  const fetchImpl: typeof fetch = (async (url: any, init: any) => {
+    const u = String(url)
+    if (throttleBuckets && u.includes('/plans/p1/buckets')) {
+      calls.push(`${init?.method ?? 'GET'} /planner/plans/p1/buckets`)
+      return new Response(JSON.stringify({ error: { message: 'Too Many Requests' } }), {
+        status: 429,
+        headers: { 'content-type': 'application/json', 'retry-after': '15' }
+      })
+    }
+    return baseFetch(url, init)
+  }) as any
+
+  const auth = stubAuth()
+  const graph = createGraph({ auth, fetchImpl })
+  const host = mockHost({ settings: { tenantId: 't' } })
+  let tick = 100
+  const worker = await mountWorker({ default: (orca: any) => main.default(orca, { auth, graph, now: () => (tick += 100) }), deactivate: main.deactivate } as any, { host })
+
+  const s1: any = await worker.request('planner.get', { refresh: true })
+  assert.equal(s1.status, 'ready')
+  assert.deepEqual(
+    s1.buckets.filter((b: any) => b.planId === 'p1').map((b: any) => b.id),
+    ['b2', 'b1']
+  )
+  assert.equal(s1.tasks.find((t: any) => t.id === 't1')?.bucketName, 'Fazendo')
+
+  throttleBuckets = true
+  const s2: any = await worker.request('planner.get', { refresh: true })
+  assert.equal(s2.status, 'ready')
+  assert.equal(s2.fetchedAt, 300)
+  assert.deepEqual(
+    s2.buckets.filter((b: any) => b.planId === 'p1').map((b: any) => b.id),
+    ['b2', 'b1']
+  )
+  assert.equal(s2.tasks.find((t: any) => t.id === 't1')?.bucketName, 'Fazendo')
   assert.ok(calls.every((c) => c.startsWith('GET ')))
   await worker.deactivate()
 })

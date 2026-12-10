@@ -22,28 +22,29 @@ Microsoft Planner is not a native task source in Orca, and reimplementing the en
 - **"My Tasks" view:** loads tasks from visible plans (`/planner/plans/{id}/tasks`) alongside `/me/planner/tasks`, grouped by plan with bucket, status, priority, due date, and checklist progress.
 - **Focused filtering:** shows your assigned and unassigned tasks (such as personal plans and team backlog) by default, lets you switch to team tasks, search by title/bucket/plan, filter by status or priority, toggle individual plans on/off, and surface `roster` plans (Loop / meeting action items) cleanly.
 - **On-demand details & fast jump:** inspect a card's read-only description and checklist (`/planner/tasks/{id}/details`) inside Orca or jump straight to its plan in Planner web.
-- **Strict read-only Phase 1:** requests only `Tasks.Read` and sends only `GET` requests — nothing modifies your Planner data yet.
+- **Fullscreen read-only dashboard (`Quadro do Planner`):** open a full-screen tab via the Orca `+` menu or Command Palette (`customEditors` + `newFiles`, `frame: "isolated"`, zero extra capabilities) to switch between **Quadro** (Kanban) and **Lista** (sortable table), group by **Bucket** (ordered by `orderHint`, including empty buckets), **Atribuído a** (resolving real display names via delegated `User.ReadBasic.All` with in-memory cache and graceful `403` fallback), or **Status**, filter by plan/bucket/status/priority/due range/labels/search, and inspect card details in a read-only side drawer.
+- **Strict read-only:** requests only delegated `Tasks.Read` + `User.ReadBasic.All` + `offline_access` and sends only `GET` requests — nothing modifies your Planner data.
 
 ---
 
 ## Architecture & Security Model
 
 ```text
-Panel (src/panel.tsx — zero network)
+Sidebar Panel (src/panel.tsx) & Fullscreen Dashboard (src/board.ts) — zero network
    │  typed RPC (src/protocol.ts): plugin.request / planner.changed
    ▼
 Trusted Worker (src/worker.ts — Node.js)
    ├── src/auth.ts   ──►  login.microsoftonline.com  (OAuth 2.0 + PKCE S256, local loopback)
-   ├── src/graph.ts  ──►  graph.microsoft.com/v1.0   (/me/planner/plans, /me/planner/tasks, /plans/{id}/tasks, /buckets, /details)
+   ├── src/graph.ts  ──►  graph.microsoft.com/v1.0   (/me/planner/plans, /tasks, /buckets, /details, /me, /users/{id})
    ├── secrets:own   ──►  encrypted OAuth tokens (OS keyring, in-memory fallback)
-   └── storage:own   ──►  local snapshot cache + hidden plan preferences
+   └── storage:own   ──►  local snapshot cache (without colleague names) + hidden plan preferences
 ```
 
 ### Key Design Decisions
 
 - **Zero-network UI isolation:** `src/panel.tsx` never touches the network. All Entra and Graph communication runs inside the Node `trusted-worker` behind a single typed contract in `src/protocol.ts` (`declare module 'orca'`).
 - **Zero runtime dependencies:** OAuth 2.0 Authorization Code + PKCE (`S256`) is implemented natively in `src/auth.ts` with `node:crypto` and `node:http` — dual-stack loopback (`127.0.0.1` + optional `::1`) with auto-shutdown, strict GUID validation for client/tenant IDs, HTML-escaped callback responses, refresh token rotation, and deduplicated concurrent token refreshes.
-- **Least privilege (enforced by tests):** Phase 1 requests only delegated `Tasks.Read` + `offline_access` (never `*.All`, never application permissions, never tenant-wide admin consent). An automated test in `src/worker.test.ts` asserts that only `GET` requests are issued.
+- **Least privilege (enforced by tests):** requests only delegated `Tasks.Read`, `User.ReadBasic.All` (basic profile names for *Assigned to* columns, in-memory cache only, graceful fallback on `403`), and `offline_access` — never broad scopes (`Tasks.ReadWrite.All`, `Group.Read.All`, `User.Read.All`), never application permissions, never tenant-wide admin consent. An automated test in `src/worker.test.ts` asserts that only `GET` requests are issued.
 - **Safe Graph pagination:** `src/graph.ts` validates that every `@odata.nextLink` URL resolves strictly to the `https://graph.microsoft.com` origin before requesting a token or attaching the `Authorization: Bearer` header.
 - **Offline-first resilience:** uses a *stale-while-revalidate* cache in `storage:own` so the panel opens immediately with the last good snapshot. On network failures or `429`/`503` throttling, the cached snapshot stays visible with a warning banner while respecting `Retry-After`. Buckets are fetched sequentially to avoid Graph rate limits, and `Prefer: include-unknown-enum-members` ensures `roster` plans are classified accurately.
 - **Agent-safe trust boundary:** task titles, notes, and comments are untrusted third-party input. The panel only displays them — card content is never passed to agents with access to infrastructure or privileged tools, mitigating prompt injection by design.
@@ -59,7 +60,7 @@ Create a single-tenant public client app registration once in the Microsoft Entr
    - **Supported account types:** *Accounts in this organizational directory only* (single tenant)
    - **Redirect URI:** platform **Public client/native (mobile & desktop)**, value `http://localhost:43120/callback`
 2. **API permissions**
-   - Keep only **Microsoft Graph → Delegated → `Tasks.Read`** (the default `User.Read` permission can be removed).
+   - Add **Microsoft Graph → Delegated → `Tasks.Read`** and **`User.ReadBasic.All`** (the default `User.Read` permission can be removed; `User.ReadBasic.All` requires no admin consent and enables real member names in the fullscreen dashboard).
    - **Do not click "Grant admin consent"** — consent is granted individually by the signed-in user on first login.
 3. **Authentication**
    - Keep **Allow public client flows** set to **No** (this plugin uses Authorization Code + PKCE, not device code flow).
@@ -151,26 +152,27 @@ O `orca-planner` adota um recorte intencionalmente enxuto:
 - **Visão "Meus cards":** lê as tarefas dos planos visíveis (`/planner/plans/{id}/tasks`) junto com `/me/planner/tasks`, agrupadas por plano com bucket, status, prioridade, prazo e progresso do checklist.
 - **Filtros objetivos:** exibe por padrão seus cards e os cards sem responsável (como planos pessoais e backlog), permite alternar para os cards da equipe, buscar por título/bucket/plano, filtrar por status ou prioridade, ativar/ocultar planos individualmente e trata planos `roster` (itens de ação de reuniões / Loop) de forma limpa.
 - **Detalhes sob demanda e acesso rápido:** inspecione descrição e checklist somente leitura (`/planner/tasks/{id}/details`) dentro do Orca ou abra o respectivo plano diretamente no Planner web.
-- **Fase 1 estritamente somente leitura:** solicita apenas `Tasks.Read` e envia apenas requisições `GET` — nada altera seus dados no Planner nesta fase.
+- **Dashboard em tela cheia somente leitura (`Quadro do Planner`):** abra uma aba em tela cheia pelo menu `+` do Orca ou pela Command Palette (`customEditors` + `newFiles`, `frame: "isolated"`, sem capabilities adicionais) para alternar entre **Quadro** e **Lista** (tabela ordenável), agrupar por **Bucket** (ordenado por `orderHint`, incluindo buckets vazios), **Atribuído a** (resolvendo nomes reais via `User.ReadBasic.All` delegado com cache em memória e fallback gracioso em `403`) ou **Status**, filtrar por plano/bucket/status/prioridade/prazo/rótulo/busca e abrir detalhes somente leitura no painel lateral direito.
+- **Estritamente somente leitura:** solicita apenas `Tasks.Read`, `User.ReadBasic.All` e `offline_access` delegados e envia apenas requisições `GET` — nada altera seus dados no Planner.
 
 ### Arquitetura e modelo de segurança
 
 ```text
-Painel (src/panel.tsx — zero rede)
+Painel lateral (src/panel.tsx) e Dashboard em tela cheia (src/board.ts) — zero rede
    │  RPC tipado (src/protocol.ts): plugin.request / planner.changed
    ▼
 Trusted Worker (src/worker.ts — Node.js)
    ├── src/auth.ts   ──►  login.microsoftonline.com  (OAuth 2.0 + PKCE S256, loopback local)
-   ├── src/graph.ts  ──►  graph.microsoft.com/v1.0   (/me/planner/plans, /me/planner/tasks, /plans/{id}/tasks, /buckets, /details)
+   ├── src/graph.ts  ──►  graph.microsoft.com/v1.0   (/me/planner/plans, /tasks, /buckets, /details, /me, /users/{id})
    ├── secrets:own   ──►  tokens OAuth cifrados (chaveiro do SO, fallback em memória)
-   └── storage:own   ──►  cache local do último snapshot + preferências de planos ocultos
+   └── storage:own   ──►  cache local do último snapshot (sem nomes de colegas) + planos ocultos
 ```
 
 #### Principais decisões de design
 
 - **Isolamento de UI sem rede:** `src/panel.tsx` nunca acessa a rede. Toda comunicação com Microsoft Entra e Microsoft Graph acontece dentro do `trusted-worker` em Node por trás de um contrato único e tipado em `src/protocol.ts` (`declare module 'orca'`).
 - **Zero dependências de runtime:** o fluxo OAuth 2.0 Authorization Code + PKCE (`S256`) é implementado nativamente em `src/auth.ts` com `node:crypto` e `node:http` — loopback dual-stack (`127.0.0.1` + `::1` opcional) com desligamento automático, validação estrita de GUID para client/tenant ID, respostas HTML escapadas no callback, rotação de refresh token e deduplicação de renovações concorrentes.
-- **Menor privilégio (garantido por testes):** a Fase 1 solicita apenas `Tasks.Read` + `offline_access` delegados (nunca `*.All`, nunca permissões de aplicação, nunca admin consent para o tenant inteiro). Um teste automatizado em `src/worker.test.ts` garante que apenas requisições `GET` são emitidas.
+- **Menor privilégio (garantido por testes):** solicita apenas `Tasks.Read`, `User.ReadBasic.All` (nomes básicos para colunas de *Atribuído a*, somente em memória e com fallback gracioso em `403`) e `offline_access` delegados — nunca escopos amplos (`Tasks.ReadWrite.All`, `Group.Read.All`, `User.Read.All`), nunca permissões de aplicação, nunca admin consent para o tenant inteiro. Um teste automatizado em `src/worker.test.ts` garante que apenas requisições `GET` são emitidas.
 - **Paginação segura no Graph:** `src/graph.ts` valida que toda URL `@odata.nextLink` resolve estritamente para a origem `https://graph.microsoft.com` antes de solicitar token ou anexar o cabeçalho `Authorization: Bearer`.
 - **Resiliência offline-first:** usa cache *stale-while-revalidate* em `storage:own` para que o painel abra imediatamente com o último snapshot válido. Em falhas de rede ou throttling `429`/`503`, o snapshot em cache permanece visível com um banner de aviso respeitando `Retry-After`. Os buckets são buscados em sequência para evitar limites de taxa do Graph, e `Prefer: include-unknown-enum-members` garante a classificação correta de planos `roster`.
 - **Fronteira de confiança segura para agentes:** títulos, notas e comentários das tarefas são entrada de terceiros não confiável. O painel apenas os exibe — o conteúdo dos cards nunca é enviado a agentes com acesso a infraestrutura ou ferramentas privilegiadas, mitigando prompt injection por design.
@@ -184,7 +186,7 @@ Crie um registro de aplicativo cliente público de locatário único (*single-te
    - **Tipos de conta com suporte:** *Somente contas neste diretório organizacional* (single tenant)
    - **Redirect URI:** plataforma **Cliente público/nativo (móvel e área de trabalho)**, valor `http://localhost:43120/callback`
 2. **API permissions (Permissões de API)**
-   - Mantenha apenas **Microsoft Graph → Delegadas → `Tasks.Read`** (a permissão padrão `User.Read` pode ser removida).
+   - Adicione **Microsoft Graph → Delegadas → `Tasks.Read`** e **`User.ReadBasic.All`** (a permissão padrão `User.Read` pode ser removida; `User.ReadBasic.All` não exige admin consent e permite exibir os nomes reais em *Atribuído a* no dashboard).
    - **Não clique em "Grant admin consent"** — o consentimento é concedido individualmente pelo usuário autenticado no primeiro login.
 3. **Authentication (Autenticação)**
    - Mantenha **Allow public client flows** (*Permitir fluxos de cliente público*) como **No** (este plugin usa Authorization Code + PKCE, não device code flow).

@@ -4,6 +4,19 @@ export {}
 /** Estado de um retrato do Planner. `ready` tem cards; os outros pedem uma ação ou explicam o erro. */
 export type Status = 'needs-setup' | 'unauthenticated' | 'ready' | 'offline' | 'error'
 
+export interface PlanBucket {
+  id: string
+  planId: string
+  name: string
+  orderHint: string
+}
+
+export interface AssigneeInfo {
+  id: string
+  displayName: string
+  isMe?: boolean
+}
+
 export interface PlanInfo {
   id: string
   title: string
@@ -15,12 +28,16 @@ export interface PlanInfo {
   total?: number
   /** Se o plano aparece no painel. */
   shown: boolean
+  /** Rótulos/categorias do plano (`category1`..`category25` -> nome configurado no Planner). */
+  categories?: Record<string, string>
 }
 
 export interface TaskInfo {
   id: string
   title: string
   planId: string
+  /** ID do bucket no Planner (para agrupamento exato no dashboard). */
+  bucketId?: string
   bucketName: string
   /** 0 não iniciada, 50 em andamento, 100 concluída. */
   percentComplete: number
@@ -34,6 +51,14 @@ export interface TaskInfo {
   activeChecklistItemCount?: number
   assignedToMe?: boolean
   assigneeCount?: number
+  /** IDs dos usuários atribuídos ao card (chaves válidas de `assignments`, sem `@odata.*`). */
+  assigneeIds?: string[]
+  /** Nomes resolvidos em memória via `User.ReadBasic.All` (com fallback seguro quando indisponível). */
+  assignees?: AssigneeInfo[]
+  /** Chaves de categoria aplicadas no card (ex.: `category1`). */
+  appliedCategories?: string[]
+  /** OrderHint do card no bucket, quando fornecido pelo Graph. */
+  orderHint?: string
 }
 
 export interface ChecklistItem {
@@ -55,7 +80,13 @@ export interface Snapshot {
   message?: string
   fetchedAt: number | null
   tenantId: string | null
+  /** ID do usuário autenticado (`/me`), quando disponível. */
+  meId?: string | null
+  /** Nome do usuário autenticado (`/me`), apenas em memória do worker. */
+  meDisplayName?: string | null
   plans: PlanInfo[]
+  /** Buckets de todos os planos visíveis, ordenados por `orderHint` (inclui buckets vazios). */
+  buckets?: PlanBucket[]
   tasks: TaskInfo[]
 }
 

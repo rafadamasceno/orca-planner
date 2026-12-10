@@ -52,11 +52,32 @@
         "ui": "components"
       }
     ],
+    "customEditors": [
+      {
+        "id": "board",
+        "title": "Quadro do Planner",
+        "extensions": [
+          ".planner"
+        ],
+        "filenames": [
+          "Planner"
+        ],
+        "entry": "src/board.ts",
+        "frame": "isolated"
+      }
+    ],
+    "newFiles": [
+      {
+        "id": "board",
+        "title": "Quadro do Planner",
+        "extension": ".planner"
+      }
+    ],
     "settings": [
       {
         "key": "clientId",
         "title": "Application (client) ID",
-        "description": "Do registro de app no Entra (cliente público, permissão delegada Tasks.Read). A tela Conectar do painel preenche.",
+        "description": "Do registro de app no Entra (cliente público, permissões delegadas Tasks.Read e User.ReadBasic.All). A tela Conectar do painel preenche.",
         "type": "string",
         "maxLength": 64,
         "placeholder": "00000000-0000-0000-0000-000000000000"
