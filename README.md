@@ -8,8 +8,8 @@
 
 Your Microsoft Planner tasks in the [Orca](https://orca.dev) sidebar, powered by Microsoft Graph.
 
-> **Status: Active Development — Phase 1 Live-Validated (`v0.1.1`) · Phase 2 Editing Live-Validated (`feat/phase2-editing`)**
-> Phase 1 (`v0.1.1`) is published and verified end-to-end against Microsoft Entra and Graph. Phase 2 upgrades the delegated scope to `Tasks.ReadWrite` + `offline_access` and adds incremental task editing (status, bucket, priority, title, due date, description, and interactive checklist) with `If-Match` ETag concurrency and `409`/`412` conflict recovery, alongside zero-network automated tests (`43/43` passing) and Orca visual checks (`fresh` and `cached`).
+> **Status: Active Development — Phase 2 (Editing) Live-Validated & Published (`v0.2.0`)**
+> Phase 2 (`v0.2.0`) is verified end-to-end against Microsoft Entra and Microsoft Graph: delegated `Tasks.ReadWrite` + `offline_access`, incremental task editing (status, bucket including empty/newly created buckets via on-demand `plan.buckets`, priority, title, due date, description, and interactive checklist), `If-Match` ETag optimistic concurrency with explicit `409`/`412` conflict recovery, zero-network automated tests (`43/43` passing), and Orca visual checks (`fresh` and `cached`).
 
 ---
 
@@ -117,7 +117,7 @@ orca plugin open local.planner --panel planner
 | Phase | Scope | Status |
 |---|---|---|
 | **1. Read-Only** | Delegated Entra PKCE login, `Tasks.Read` + `GET`-only Graph client, "My Tasks" sidebar panel, search/filters & on-demand read-only details, plan toggles, `roster` plan support, local cache & offline/429 fallback, offline unit/visual tests | **Live-validated & published (`v0.1.1`)** — verified end-to-end against Entra & Graph |
-| **2. Editing** | Upgrade to `Tasks.ReadWrite`; update progress, priority, bucket, title, due date, description, and checklist using ETag (`If-Match`) optimistic concurrency with explicit `409 Conflict` and `412 Precondition Failed` recovery | **Live-validated (`feat/phase2-editing`)** — verified end-to-end against Entra & Graph |
+| **2. Editing** | Upgrade to `Tasks.ReadWrite`; update progress, priority, bucket, title, due date, description, and checklist using ETag (`If-Match`) optimistic concurrency with explicit `409 Conflict` and `412 Precondition Failed` recovery | **Live-validated & published (`v0.2.0`)** — verified end-to-end against Entra & Graph |
 | **3. Agents & CLI** | Agnostic local CLI (`planner list`, `planner show`); strict isolation from privileged agents; mandatory human-in-the-loop approval before any write action | Planned |
 
 ---
@@ -140,8 +140,8 @@ orca plugin open local.planner --panel planner
 
 Suas tarefas do Microsoft Planner na barra lateral do [Orca](https://orca.dev), via Microsoft Graph.
 
-> **Status: Desenvolvimento ativo — Fase 1 validada ao vivo (`v0.1.1`) · Fase 2 de edição validada ao vivo (`feat/phase2-editing`)**
-> A Fase 1 (`v0.1.1`) está publicada e validada ponta a ponta no Entra e no Graph. A Fase 2 evolui o escopo delegado para `Tasks.ReadWrite` + `offline_access` e adiciona edição incremental dos cards (status, bucket, prioridade, título, prazo, descrição e checklist interativo) com concorrência otimista via ETag (`If-Match`) e recuperação explícita em `409`/`412`, além de testes automatizados sem rede (`43/43` passando) e checagens visuais no Orca (`fresh` e `cached`).
+> **Status: Desenvolvimento ativo — Fase 2 (Edição) validada ao vivo e publicada (`v0.2.0`)**
+> A Fase 2 (`v0.2.0`) está validada ponta a ponta no Microsoft Entra e no Microsoft Graph: escopo delegado `Tasks.ReadWrite` + `offline_access`, edição incremental de cards (status, bucket incluindo buckets novos/vazios via `plan.buckets` sob demanda, prioridade, título, prazo, descrição e checklist interativo), concorrência otimista por ETag (`If-Match`) com recuperação explícita em `409`/`412`, testes automatizados sem rede (`43/43` passando) e checagens visuais no Orca (`fresh` e `cached`).
 
 ### Problema e escopo
 
@@ -237,7 +237,7 @@ orca plugin open local.planner --panel planner
 | Fase | Escopo | Status |
 |---|---|---|
 | **1. Somente leitura** | Login delegado no Entra com PKCE, cliente Graph `Tasks.Read` + apenas `GET`, painel lateral "Meus cards", busca/filtros e detalhes sob demanda, alternância de planos, suporte a planos `roster`, cache local e fallback offline/429, testes unitários e visuais sem rede | **Validada ao vivo e publicada (`v0.1.1`)** — verificada ponta a ponta no Entra e no Graph |
-| **2. Edição** | Evolução para `Tasks.ReadWrite`; atualizar progresso, prioridade, bucket, título, prazo, descrição e checklist usando concorrência otimista via ETag (`If-Match`) com tratamento explícito de `409 Conflict` e `412 Precondition Failed` | **Validada ao vivo (`feat/phase2-editing`)** — verificada ponta a ponta no Entra e no Graph |
+| **2. Edição** | Evolução para `Tasks.ReadWrite`; atualizar progresso, prioridade, bucket, título, prazo, descrição e checklist usando concorrência otimista via ETag (`If-Match`) com tratamento explícito de `409 Conflict` e `412 Precondition Failed` | **Validada ao vivo e publicada (`v0.2.0`)** — verificada ponta a ponta no Entra e no Graph |
 | **3. Agentes e CLI** | CLI local agnóstica (`planner list`, `planner show`); isolamento estrito de agentes privilegiados; aprovação humana obrigatória antes de qualquer ação de escrita | Planejada |
 
 ### Licença
