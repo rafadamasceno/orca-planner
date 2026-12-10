@@ -1,12 +1,12 @@
-// Lógica pura do Dashboard em tela cheia (v0.2.0, somente leitura).
+// Lógica pura do Dashboard em tela cheia (v0.3.0 — interativo com ETag, fotos e drag-and-drop).
 // Sem acesso a DOM, rede ou Node — compartilhada entre src/board.ts e os testes em Node.
-import type { AssigneeInfo, PlanBucket, PlanInfo, Snapshot, TaskInfo } from './protocol'
+import type { AssigneeInfo, BoardPrefs, PlanBucket, PlanInfo, Snapshot, TaskAssignmentPatchValue, TaskInfo, TaskPatch } from './protocol'
 
 export type ViewMode = 'board' | 'list'
 export type GroupBy = 'bucket' | 'assignee' | 'status'
 export type StatusFilter = 'open' | 'not-started' | 'in-progress' | 'overdue' | 'completed' | 'all'
 export type PriorityFilter = 'all' | 'urgent' | 'important' | 'medium' | 'low'
-export type AssigneeFilter = 'all' | 'mine-or-unassigned' | 'mine' | 'unassigned'
+export type AssigneeFilter = 'all' | 'mine-or-unassigned' | 'mine' | 'unassigned' | `user:${string}`
 export type DueFilter = 'all' | 'overdue' | 'today' | 'tomorrow' | 'this-week' | 'next-week' | 'future' | 'no-date'
 export type SortColumn = 'title' | 'plan' | 'bucket' | 'assignee' | 'status' | 'priority' | 'due' | 'checklist'
 export type SortDirection = 'asc' | 'desc'
@@ -37,9 +37,16 @@ export interface BoardColumn {
   id: string
   title: string
   subtitle?: string
+  badge?: string
   kind: GroupBy
   isMe?: boolean
   isUnassigned?: boolean
+  userId?: string
+  photoDataUrl?: string
+  planId?: string
+  bucketId?: string
+  bucketEtag?: string
+  bucketOrderHint?: string
   openTasks: TaskInfo[]
   completedTasks: TaskInfo[]
   totalCount: number
@@ -59,37 +66,46 @@ export interface CategoryOption {
 const PLANNER_WEB = 'https://planner.cloud.microsoft/webui/plan'
 const DAY_MS = 24 * 3600_000
 
+const VALID_STATUS_FILTERS = new Set<StatusFilter>(['open', 'not-started', 'in-progress', 'overdue', 'completed', 'all'])
+const VALID_PRIORITY_FILTERS = new Set<PriorityFilter>(['all', 'urgent', 'important', 'medium', 'low'])
+const VALID_DUE_FILTERS = new Set<DueFilter>(['all', 'overdue', 'today', 'tomorrow', 'this-week', 'next-week', 'future', 'no-date'])
+const VALID_SORT_COLS = new Set<SortColumn>(['title', 'plan', 'bucket', 'assignee', 'status', 'priority', 'due', 'checklist'])
+
 /** Paleta inspirada nos rótulos do Microsoft Planner (`category1`..`category25`). */
 const CATEGORY_PALETTE = [
-  '#e11d48', // 1 rosa/vermelho
-  '#dc2626', // 2 vermelho
-  '#ea580c', // 3 laranja
-  '#d97706', // 4 âmbar
-  '#16a34a', // 5 verde
-  '#0d9488', // 6 azul-petróleo
-  '#0284c7', // 7 azul
-  '#4f46e5', // 8 índigo
-  '#7c3aed', // 9 roxo
-  '#9333ea', // 10 violeta
-  '#c026d3', // 11 fúcsia
-  '#65a30d', // 12 lima
-  '#059669', // 13 esmeralda
-  '#0891b2', // 14 ciano
-  '#2563eb', // 15 azul-royal
-  '#b45309', // 16 bronze
-  '#9f1239', // 17 vinho
-  '#475569', // 18 ardósia
-  '#52525b', // 19 zinco
-  '#57534e', // 20 pedra
-  '#be123c', // 21 carmesim
-  '#15803d', // 22 floresta
-  '#0369a1', // 23 oceano
-  '#6d28d9', // 24 ametista
-  '#a16207'  // 25 ocre
+  '#e11d48',
+  '#dc2626',
+  '#ea580c',
+  '#d97706',
+  '#16a34a',
+  '#0d9488',
+  '#0284c7',
+  '#4f46e5',
+  '#7c3aed',
+  '#9333ea',
+  '#c026d3',
+  '#65a30d',
+  '#059669',
+  '#0891b2',
+  '#2563eb',
+  '#b45309',
+  '#9f1239',
+  '#475569',
+  '#52525b',
+  '#57534e',
+  '#be123c',
+  '#15803d',
+  '#0369a1',
+  '#6d28d9',
+  '#a16207'
 ]
 
 export function planUrl(planId: string, tenantId: string | null): string {
   return `${PLANNER_WEB}/${encodeURIComponent(planId)}/view/board${tenantId ? `?tid=${encodeURIComponent(tenantId)}` : ''}`
+}
+
+export function hasWriteScope(scopes: string | undefined | null): boolean {
+  return /\bTasks\.ReadWrite\b/i.test(scopes ?? '')
 }
 
 export function normalizeSearch(text: string): string {
@@ -98,6 +114,23 @@ export function normalizeSearch(text: string): string {
     .replace(/[\u0300-\u036f]/g, '')
     .toLowerCase()
     .trim()
+}
+
+export function compareOrderHint(a: string, b: string): number {
+  if (!a && !b) return 0
+  if (!a) return 1
+  if (!b) return -1
+  return a < b ? -1 : a > b ? 1 : 0
+}
+
+/** Calcula o orderHint oficial do Microsoft Planner para inserir entre `prevHint` e `nextHint`. */
+export function computeOrderHint(prevHint?: string | null, nextHint?: string | null): string {
+  const prev = typeof prevHint === 'string' ? prevHint : ''
+  const next = typeof nextHint === 'string' ? nextHint : ''
+  if (!prev && !next) return ' !'
+  if (!prev) return ` ${next}!`
+  if (!next) return `${prev} !`
+  return `${prev} ${next}!`
 }
 
 export function statusLabel(pct: number): string {
@@ -126,7 +159,7 @@ export function checklistProgress(task: TaskInfo): { done: number; total: number
   return { done, total }
 }
 
-export function dueLabel(iso: string | null, now = Date.now()): { text: string; overdue: boolean } | null {
+export function dueLabel(iso: string | null | undefined, now = Date.now()): { text: string; overdue: boolean } | null {
   if (!iso) return null
   const d = new Date(iso)
   if (Number.isNaN(d.getTime())) return null
@@ -134,11 +167,26 @@ export function dueLabel(iso: string | null, now = Date.now()): { text: string; 
   return { text, overdue: classifyDueRange(iso, now) === 'overdue' }
 }
 
-export function formatDateBr(iso: string | null): string | null {
+export function formatDateBr(iso: string | null | undefined): string | null {
   if (!iso) return null
   const d = new Date(iso)
   if (Number.isNaN(d.getTime())) return null
   return d.toLocaleDateString('pt-BR', { day: '2-digit', month: '2-digit', year: 'numeric', timeZone: 'UTC' })
+}
+
+export function formatDateInput(iso: string | null | undefined): string {
+  if (!iso) return ''
+  const d = new Date(iso)
+  if (Number.isNaN(d.getTime())) return ''
+  return d.toISOString().slice(0, 10)
+}
+
+export function dateInputToIso(value: string): string | null {
+  const clean = value.trim()
+  if (!clean) return null
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(clean)) return null
+  const iso = `${clean}T00:00:00Z`
+  return Number.isNaN(Date.parse(iso)) ? null : iso
 }
 
 export function formatRelativePtBr(at: number | null, now = Date.now()): string {
@@ -154,7 +202,7 @@ export function formatRelativePtBr(at: number | null, now = Date.now()): string 
 }
 
 /** Classifica o prazo nas faixas padrão do Microsoft Planner (base UTC de calendário). */
-export function classifyDueRange(iso: string | null, now = Date.now()): Exclude<DueFilter, 'all'> {
+export function classifyDueRange(iso: string | null | undefined, now = Date.now()): Exclude<DueFilter, 'all'> {
   if (!iso) return 'no-date'
   const d = new Date(iso)
   if (Number.isNaN(d.getTime())) return 'no-date'
@@ -201,27 +249,43 @@ export function isUnassigned(task: TaskInfo): boolean {
   return task.assigneeCount === 0
 }
 
-/** Resolve lista de responsáveis de um card usando nomes em memória ou fallback seguro. */
-export function resolveTaskAssignees(task: TaskInfo, snapshot: Pick<Snapshot, 'meId' | 'meDisplayName'>): AssigneeInfo[] {
+/** Resolve lista de responsáveis de um card usando nomes e fotos em memória ou fallback seguro. */
+export function resolveTaskAssignees(
+  task: TaskInfo,
+  snapshot: Pick<Snapshot, 'meId' | 'meDisplayName' | 'mePhotoDataUrl'>
+): AssigneeInfo[] {
   if (Array.isArray(task.assignees) && task.assignees.length > 0) {
-    return task.assignees.map((a) => ({
-      id: a.id,
-      displayName: a.isMe ? a.displayName || snapshot.meDisplayName || 'Você' : a.displayName || shortFallbackName(a.id),
-      ...(a.isMe ? { isMe: true } : {})
-    }))
+    return task.assignees.map((a) => {
+      const photoDataUrl = a.photoDataUrl ?? (a.isMe ? snapshot.mePhotoDataUrl ?? undefined : undefined)
+      return {
+        id: a.id,
+        displayName: a.isMe ? a.displayName || snapshot.meDisplayName || 'Você' : a.displayName || shortFallbackName(a.id),
+        ...(a.isMe ? { isMe: true } : {}),
+        ...(photoDataUrl ? { photoDataUrl } : {})
+      }
+    })
   }
   if (Array.isArray(task.assigneeIds) && task.assigneeIds.length > 0) {
     return task.assigneeIds.map((uid) => {
       const isMe = Boolean(snapshot.meId && uid === snapshot.meId)
+      const photoDataUrl = isMe ? snapshot.mePhotoDataUrl ?? undefined : undefined
       return {
         id: uid,
         displayName: isMe ? snapshot.meDisplayName || 'Você' : shortFallbackName(uid),
-        ...(isMe ? { isMe: true } : {})
+        ...(isMe ? { isMe: true } : {}),
+        ...(photoDataUrl ? { photoDataUrl } : {})
       }
     })
   }
   if (task.assignedToMe === true) {
-    return [{ id: snapshot.meId || '__me__', displayName: snapshot.meDisplayName || 'Você', isMe: true }]
+    return [
+      {
+        id: snapshot.meId || '__me__',
+        displayName: snapshot.meDisplayName || 'Você',
+        isMe: true,
+        ...(snapshot.mePhotoDataUrl ? { photoDataUrl: snapshot.mePhotoDataUrl } : {})
+      }
+    ]
   }
   if ((task.assigneeCount ?? 0) > 0) {
     return [{ id: '__other__', displayName: (task.assigneeCount ?? 1) > 1 ? `Equipe (${task.assigneeCount})` : 'Outro membro' }]
@@ -231,16 +295,83 @@ export function resolveTaskAssignees(task: TaskInfo, snapshot: Pick<Snapshot, 'm
 
 export function formatAssigneesSummary(assignees: AssigneeInfo[]): string {
   if (assignees.length === 0) return 'Sem responsável'
-  return assignees.map((a) => (a.isMe ? 'Você' : a.displayName)).join(', ')
+  return assignees.map((a) => a.displayName).join(', ')
 }
 
+/** Iniciais a partir do nome real (ex.: "Rafa Damasceno" -> "RD"). Nunca retorna "VC". */
 export function initialsOf(name: string): string {
   const clean = name.trim()
   if (!clean) return '?'
-  if (clean === 'Você') return 'VC'
   const parts = clean.split(/\s+/).filter(Boolean)
   if (parts.length >= 2) return (parts[0][0] + parts[parts.length - 1][0]).toUpperCase()
   return clean.slice(0, 2).toUpperCase()
+}
+
+export function hydrateBoardPrefs(prefs: BoardPrefs | null | undefined): {
+  viewMode: ViewMode
+  groupBy: GroupBy
+  filters: BoardFilters
+  sortColumn: SortColumn
+  sortDirection: SortDirection
+  assigneeColumnOrder: string[]
+} {
+  const viewMode: ViewMode = prefs?.viewMode === 'list' ? 'list' : 'board'
+  const groupBy: GroupBy =
+    prefs?.groupBy === 'assignee' || prefs?.groupBy === 'status' || prefs?.groupBy === 'bucket' ? prefs.groupBy : 'bucket'
+  const rawF = prefs?.filters ?? {}
+  const assigneeRaw = typeof rawF.assignee === 'string' ? rawF.assignee : 'all'
+  const assignee: AssigneeFilter =
+    assigneeRaw === 'all' ||
+    assigneeRaw === 'mine-or-unassigned' ||
+    assigneeRaw === 'mine' ||
+    assigneeRaw === 'unassigned' ||
+    assigneeRaw.startsWith('user:')
+      ? (assigneeRaw as AssigneeFilter)
+      : 'all'
+  const filters: BoardFilters = {
+    planId: typeof rawF.planId === 'string' && rawF.planId ? rawF.planId : DEFAULT_FILTERS.planId,
+    query: '',
+    assignee,
+    status: VALID_STATUS_FILTERS.has(rawF.status as StatusFilter) ? (rawF.status as StatusFilter) : DEFAULT_FILTERS.status,
+    priority: VALID_PRIORITY_FILTERS.has(rawF.priority as PriorityFilter)
+      ? (rawF.priority as PriorityFilter)
+      : DEFAULT_FILTERS.priority,
+    bucket: typeof rawF.bucket === 'string' && rawF.bucket ? rawF.bucket : DEFAULT_FILTERS.bucket,
+    due: VALID_DUE_FILTERS.has(rawF.due as DueFilter) ? (rawF.due as DueFilter) : DEFAULT_FILTERS.due,
+    category: typeof rawF.category === 'string' && rawF.category ? rawF.category : DEFAULT_FILTERS.category
+  }
+  const sortColumn: SortColumn = VALID_SORT_COLS.has(prefs?.sortColumn as SortColumn) ? (prefs!.sortColumn as SortColumn) : 'due'
+  const sortDirection: SortDirection = prefs?.sortDirection === 'desc' ? 'desc' : 'asc'
+  const assigneeColumnOrder = Array.isArray(prefs?.assigneeColumnOrder)
+    ? [...new Set(prefs.assigneeColumnOrder.filter((v): v is string => typeof v === 'string' && v.length > 0))]
+    : []
+  return { viewMode, groupBy, filters, sortColumn, sortDirection, assigneeColumnOrder }
+}
+
+export function serializeBoardPrefs(state: {
+  viewMode: ViewMode
+  groupBy: GroupBy
+  filters: BoardFilters
+  sortColumn: SortColumn
+  sortDirection: SortDirection
+  assigneeColumnOrder: string[]
+}): BoardPrefs {
+  return {
+    viewMode: state.viewMode,
+    groupBy: state.groupBy,
+    filters: {
+      planId: state.filters.planId,
+      assignee: state.filters.assignee,
+      status: state.filters.status,
+      priority: state.filters.priority,
+      bucket: state.filters.bucket,
+      due: state.filters.due,
+      category: state.filters.category
+    },
+    sortColumn: state.sortColumn,
+    sortDirection: state.sortDirection,
+    ...(state.assigneeColumnOrder.length > 0 ? { assigneeColumnOrder: state.assigneeColumnOrder } : {})
+  }
 }
 
 export function hasActiveFilters(filters: BoardFilters): boolean {
@@ -306,6 +437,42 @@ export function listBucketOptions(snapshot: Snapshot, planId: string): BucketOpt
   return options
 }
 
+/** Lista todos os usuários presentes nos cards dos planos ativos (próprio usuário primeiro, depois colegas A-Z). */
+export function listAssigneeUsers(snapshot: Snapshot, planId: string): AssigneeInfo[] {
+  const activePlans = getActivePlans(snapshot, planId)
+  const activeIds = new Set(activePlans.map((p) => p.id))
+  const byId = new Map<string, AssigneeInfo>()
+
+  if (snapshot.meId) {
+    byId.set(snapshot.meId, {
+      id: snapshot.meId,
+      displayName: snapshot.meDisplayName?.trim() || 'Você',
+      isMe: true,
+      ...(snapshot.mePhotoDataUrl ? { photoDataUrl: snapshot.mePhotoDataUrl } : {})
+    })
+  }
+
+  for (const t of snapshot.tasks) {
+    if (!activeIds.has(t.planId)) continue
+    for (const a of resolveTaskAssignees(t, snapshot)) {
+      if (a.id === '__other__') continue
+      const existing = byId.get(a.id)
+      if (!existing) {
+        byId.set(a.id, a)
+      } else {
+        if (!existing.photoDataUrl && a.photoDataUrl) existing.photoDataUrl = a.photoDataUrl
+        if (a.isMe) existing.isMe = true
+      }
+    }
+  }
+
+  return [...byId.values()].sort((a, b) => {
+    if (a.isMe && !b.isMe) return -1
+    if (!a.isMe && b.isMe) return 1
+    return a.displayName.localeCompare(b.displayName, 'pt-BR')
+  })
+}
+
 export function listCategoryOptions(snapshot: Snapshot, planId: string): CategoryOption[] {
   const activePlans = getActivePlans(snapshot, planId)
   const activeIds = new Set(activePlans.map((p) => p.id))
@@ -359,6 +526,14 @@ export function filterBoardTasks(snapshot: Snapshot, filters: BoardFilters, now 
     if (filters.assignee === 'mine' && !isAssignedToMe(t)) return false
     if (filters.assignee === 'unassigned' && !isUnassigned(t)) return false
     if (filters.assignee === 'mine-or-unassigned' && !isAssignedToMe(t) && !isUnassigned(t)) return false
+    if (filters.assignee.startsWith('user:')) {
+      const targetUid = filters.assignee.slice(5)
+      const assignees = resolveTaskAssignees(t, snapshot)
+      const match =
+        assignees.some((a) => a.id === targetUid) ||
+        (Boolean(snapshot.meId) && targetUid === snapshot.meId && t.assignedToMe === true)
+      if (!match) return false
+    }
 
     if (filters.bucket !== 'all' && taskBucketKey(t) !== filters.bucket) return false
 
@@ -386,11 +561,15 @@ export function filterBoardTasks(snapshot: Snapshot, filters: BoardFilters, now 
   })
 }
 
-/** Ordenação dentro de uma coluna do Quadro: em andamento, não iniciadas, por prazo, orderHint, título. */
-export function sortColumnTasks(tasks: TaskInfo[]): TaskInfo[] {
+/** Ordenação dentro de uma coluna do Quadro: respeita `orderHint` em Bucket quando presente. */
+export function sortColumnTasks(tasks: TaskInfo[], respectOrderHint = false): TaskInfo[] {
   const rank = (t: TaskInfo) => (t.percentComplete >= 100 ? 2 : t.percentComplete > 0 ? 0 : 1)
   const due = (t: TaskInfo) => (t.dueDateTime ? Date.parse(t.dueDateTime) : Number.MAX_SAFE_INTEGER)
   return [...tasks].sort((a, b) => {
+    if (respectOrderHint && (a.orderHint || b.orderHint)) {
+      const oh = compareOrderHint(a.orderHint ?? '', b.orderHint ?? '')
+      if (oh !== 0) return oh
+    }
     const r = rank(a) - rank(b)
     if (r !== 0) return r
     const d = due(a) - due(b)
@@ -456,14 +635,125 @@ export function sortBoardTasksForList(
   })
 }
 
-function splitOpenCompleted(tasks: TaskInfo[]): { openTasks: TaskInfo[]; completedTasks: TaskInfo[] } {
+function splitOpenCompleted(tasks: TaskInfo[], respectOrderHint = false): { openTasks: TaskInfo[]; completedTasks: TaskInfo[] } {
   const openTasks: TaskInfo[] = []
   const completedTasks: TaskInfo[] = []
   for (const t of tasks) {
     if (t.percentComplete >= 100) completedTasks.push(t)
     else openTasks.push(t)
   }
-  return { openTasks: sortColumnTasks(openTasks), completedTasks: sortColumnTasks(completedTasks) }
+  return {
+    openTasks: sortColumnTasks(openTasks, respectOrderHint),
+    completedTasks: sortColumnTasks(completedTasks, false)
+  }
+}
+
+/** Reordena uma lista de IDs movendo `draggedId` antes ou depois de `targetId`. */
+export function reorderIdList(ids: string[], draggedId: string, targetId: string, placeAfter = false): string[] | null {
+  if (draggedId === targetId) return null
+  const fromIdx = ids.indexOf(draggedId)
+  const targetIdx = ids.indexOf(targetId)
+  if (fromIdx < 0 || targetIdx < 0) return null
+  const without = ids.filter((id) => id !== draggedId)
+  const insertAt = without.indexOf(targetId) + (placeAfter ? 1 : 0)
+  const next = [...without.slice(0, insertAt), draggedId, ...without.slice(insertAt)]
+  if (next.every((id, i) => id === ids[i])) return null
+  return next
+}
+
+/** Calcula o novo `orderHint` de um bucket ao arrastá-lo para antes/depois de outro bucket do mesmo plano. */
+export function computeBucketColumnOrderHint(
+  planBuckets: PlanBucket[],
+  draggedBucketId: string,
+  targetBucketId: string,
+  placeAfter = false
+): string | null {
+  const ids = planBuckets.map((b) => b.id)
+  const reordered = reorderIdList(ids, draggedBucketId, targetBucketId, placeAfter)
+  if (!reordered) return null
+  const byId = new Map(planBuckets.map((b) => [b.id, b]))
+  const idx = reordered.indexOf(draggedBucketId)
+  const prev = idx > 0 ? byId.get(reordered[idx - 1])?.orderHint : ''
+  const next = idx < reordered.length - 1 ? byId.get(reordered[idx + 1])?.orderHint : ''
+  return computeOrderHint(prev, next)
+}
+
+/** Monta o `TaskPatch` correspondente ao soltar um card em uma coluna/posição no Quadro. */
+export function buildCardDropPatch(opts: {
+  task: TaskInfo
+  targetColumn: BoardColumn
+  sourceColumnId?: string | null
+  targetIndex?: number
+  snapshot: Snapshot
+}): { patch: TaskPatch } | { error: string } | null {
+  const { task, targetColumn, sourceColumnId, targetIndex, snapshot } = opts
+
+  if (targetColumn.kind === 'bucket') {
+    if (targetColumn.planId && targetColumn.planId !== task.planId) {
+      return { error: 'O Microsoft Planner não permite mover cards entre planos diferentes.' }
+    }
+    if (!targetColumn.bucketId) {
+      return { error: 'Esta coluna não corresponde a um bucket válido do Planner.' }
+    }
+    const siblings = targetColumn.openTasks.filter((t) => t.id !== task.id)
+    const clampedIdx =
+      targetIndex === undefined ? siblings.length : Math.max(0, Math.min(siblings.length, targetIndex))
+    const sameBucket = task.bucketId === targetColumn.bucketId
+    if (sameBucket) {
+      const currentIdx = targetColumn.openTasks.findIndex((t) => t.id === task.id)
+      if (currentIdx === clampedIdx) return null
+    }
+    const prevHint = clampedIdx > 0 ? siblings[clampedIdx - 1]?.orderHint : ''
+    const nextHint = clampedIdx < siblings.length ? siblings[clampedIdx]?.orderHint : ''
+    const orderHint = computeOrderHint(prevHint, nextHint)
+    return {
+      patch: sameBucket ? { orderHint } : { bucketId: targetColumn.bucketId, orderHint }
+    }
+  }
+
+  if (targetColumn.kind === 'status') {
+    const nextPct: 0 | 50 | 100 =
+      targetColumn.id === 'status:completed' ? 100 : targetColumn.id === 'status:in-progress' ? 50 : 0
+    const curNorm = task.percentComplete >= 100 ? 100 : task.percentComplete > 0 ? 50 : 0
+    if (curNorm === nextPct) return null
+    return { patch: { percentComplete: nextPct } }
+  }
+
+  // targetColumn.kind === 'assignee'
+  const currentIds = new Set(resolveTaskAssignees(task, snapshot).map((a) => a.id).filter((id) => id !== '__me__' && id !== '__other__'))
+  const sourceUid =
+    sourceColumnId === 'assignee:me'
+      ? snapshot.meId ?? null
+      : sourceColumnId && sourceColumnId.startsWith('assignee:') && sourceColumnId !== 'assignee:unassigned'
+        ? sourceColumnId.slice('assignee:'.length)
+        : null
+
+  if (targetColumn.isUnassigned) {
+    const assignments: Record<string, TaskAssignmentPatchValue> = {}
+    if (sourceUid && currentIds.has(sourceUid)) {
+      assignments[sourceUid] = null
+    } else {
+      for (const uid of currentIds) assignments[uid] = null
+    }
+    if (Object.keys(assignments).length === 0) return null
+    return { patch: { assignments } }
+  }
+
+  const targetUid = targetColumn.isMe ? snapshot.meId ?? null : targetColumn.userId ?? null
+  if (!targetUid) {
+    return { error: 'Não foi possível identificar o ID do responsável de destino.' }
+  }
+  if (sourceUid === targetUid) return null
+
+  const assignments: Record<string, TaskAssignmentPatchValue> = {}
+  if (!currentIds.has(targetUid)) {
+    assignments[targetUid] = { '@odata.type': '#microsoft.graph.plannerAssignment', orderHint: ' !' }
+  }
+  if (sourceUid && sourceUid !== targetUid && currentIds.has(sourceUid)) {
+    assignments[sourceUid] = null
+  }
+  if (Object.keys(assignments).length === 0) return null
+  return { patch: { assignments } }
 }
 
 /** Constrói as colunas do Quadro para os 3 modos de agrupamento: Bucket, Atribuído a e Status. */
@@ -471,7 +761,8 @@ export function buildBoardColumns(
   snapshot: Snapshot,
   filteredTasks: TaskInfo[],
   groupBy: GroupBy,
-  filters: BoardFilters
+  filters: BoardFilters,
+  assigneeColumnOrder: string[] = []
 ): BoardColumn[] {
   const activePlans = getActivePlans(snapshot, filters.planId)
   const activeIds = new Set(activePlans.map((p) => p.id))
@@ -492,7 +783,7 @@ export function buildBoardColumns(
   if (groupBy === 'assignee') {
     const unassigned: TaskInfo[] = []
     const mine: TaskInfo[] = []
-    const others = new Map<string, { displayName: string; tasks: TaskInfo[] }>()
+    const others = new Map<string, { displayName: string; photoDataUrl?: string; tasks: TaskInfo[] }>()
 
     for (const t of filteredTasks) {
       const assignees = resolveTaskAssignees(t, snapshot)
@@ -512,7 +803,8 @@ export function buildBoardColumns(
         }
         if (seenColIds.has(a.id)) continue
         seenColIds.add(a.id)
-        const entry = others.get(a.id) ?? { displayName: a.displayName, tasks: [] }
+        const entry = others.get(a.id) ?? { displayName: a.displayName, photoDataUrl: a.photoDataUrl, tasks: [] }
+        if (!entry.photoDataUrl && a.photoDataUrl) entry.photoDataUrl = a.photoDataUrl
         entry.tasks.push(t)
         others.set(a.id, entry)
       }
@@ -522,7 +814,8 @@ export function buildBoardColumns(
     }
 
     const columns: BoardColumn[] = []
-    if (filters.assignee !== 'mine') {
+    const filterUserId = filters.assignee.startsWith('user:') ? filters.assignee.slice(5) : null
+    if (filters.assignee !== 'mine' && !filterUserId) {
       const split = splitOpenCompleted(unassigned)
       columns.push({
         id: 'assignee:unassigned',
@@ -533,14 +826,20 @@ export function buildBoardColumns(
         totalCount: unassigned.length
       })
     }
-    if (filters.assignee !== 'unassigned') {
+    const showMe =
+      filters.assignee !== 'unassigned' &&
+      (!filterUserId || (Boolean(snapshot.meId) && filterUserId === snapshot.meId))
+    if (showMe) {
       const split = splitOpenCompleted(mine)
+      const meName = snapshot.meDisplayName?.trim()
       columns.push({
         id: 'assignee:me',
-        title: 'Você',
-        ...(snapshot.meDisplayName ? { subtitle: snapshot.meDisplayName } : {}),
+        title: meName || 'Você',
+        badge: 'Você',
         kind: 'assignee',
         isMe: true,
+        ...(snapshot.meId ? { userId: snapshot.meId } : {}),
+        ...(snapshot.mePhotoDataUrl ? { photoDataUrl: snapshot.mePhotoDataUrl } : {}),
         ...split,
         totalCount: mine.length
       })
@@ -552,8 +851,22 @@ export function buildBoardColumns(
         id: `assignee:${id}`,
         title: entry.displayName,
         kind: 'assignee',
+        userId: id,
+        ...(entry.photoDataUrl ? { photoDataUrl: entry.photoDataUrl } : {}),
         ...split,
         totalCount: entry.tasks.length
+      })
+    }
+
+    if (assigneeColumnOrder.length > 0) {
+      const orderRank = new Map(assigneeColumnOrder.map((id, idx) => [id, idx]))
+      columns.sort((a, b) => {
+        const ra = orderRank.get(a.id)
+        const rb = orderRank.get(b.id)
+        if (ra !== undefined && rb !== undefined) return ra - rb
+        if (ra !== undefined) return -1
+        if (rb !== undefined) return 1
+        return 0
       })
     }
     return columns
@@ -568,7 +881,7 @@ export function buildBoardColumns(
     if (!bucketMap.has(key)) bucketMap.set(key, { bucket: b, tasks: [] })
   }
 
-  const fallbackBuckets = new Map<string, { title: string; subtitle?: string; tasks: TaskInfo[] }>()
+  const fallbackBuckets = new Map<string, { title: string; subtitle?: string; planId?: string; tasks: TaskInfo[] }>()
   for (const t of filteredTasks) {
     const key = taskBucketKey(t)
     const known = bucketMap.get(key)
@@ -585,6 +898,7 @@ export function buildBoardColumns(
       fallbackBuckets.set(fbKey, {
         title: t.bucketName.trim() || 'Sem bucket',
         ...(multiplePlans && planTitle && key !== 'none' ? { subtitle: planTitle } : {}),
+        planId: t.planId,
         tasks: [t]
       })
     }
@@ -592,24 +906,29 @@ export function buildBoardColumns(
 
   const columns: BoardColumn[] = []
   for (const [key, { bucket, tasks }] of bucketMap.entries()) {
-    const split = splitOpenCompleted(tasks)
+    const split = splitOpenCompleted(tasks, true)
     const planTitle = plansById.get(bucket.planId)?.title
     columns.push({
       id: `bucket:${key}`,
       title: bucket.name || '(sem nome)',
       ...(multiplePlans && planTitle ? { subtitle: planTitle } : {}),
       kind: 'bucket',
+      planId: bucket.planId,
+      bucketId: bucket.id,
+      ...(bucket.etag ? { bucketEtag: bucket.etag } : {}),
+      bucketOrderHint: bucket.orderHint,
       ...split,
       totalCount: tasks.length
     })
   }
   for (const [key, entry] of fallbackBuckets.entries()) {
-    const split = splitOpenCompleted(entry.tasks)
+    const split = splitOpenCompleted(entry.tasks, true)
     columns.push({
       id: `bucket:${key}`,
       title: entry.title,
       ...(entry.subtitle ? { subtitle: entry.subtitle } : {}),
       kind: 'bucket',
+      ...(entry.planId ? { planId: entry.planId } : {}),
       ...split,
       totalCount: entry.tasks.length
     })

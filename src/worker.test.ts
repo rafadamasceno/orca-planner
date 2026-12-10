@@ -1,7 +1,7 @@
 // Roda activate(orca) de src/worker.ts sobre um host simulado, com fetch falso (nada vai à rede).
 import { createHash } from 'node:crypto'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
-import { buildSnapshot, parseTaskDetails, type WorkerDeps } from './worker'
+import { buildBucketPatchBody, buildDetailsPatchBody, buildSnapshot, buildTaskPatchBody, parseTaskDetails, type WorkerDeps } from './worker'
 import * as main from './worker'
 import { createAuth, PlannerError } from './auth'
 import { createGraph, parseRetryAfterSeconds } from './graph'
@@ -49,12 +49,19 @@ const PLAN_TASKS = {
   ]
 }
 
-test('buildSnapshot junta buckets, mescla cards dos planos, conta atribuições e respeita planos ocultos', () => {
-  const s = buildSnapshot({ plans: PLANS, tasks: TASKS, buckets: BUCKETS, hidden: ['p2'], tenantId: 'tid', now: 1000 })
+test('buildSnapshot junta buckets (incluindo vazios), mescla cards dos planos, conta atribuições e respeita planos ocultos', () => {
+  const bucketsWithEmpty = {
+    ...BUCKETS,
+    p1: [...BUCKETS.p1, { id: 'b-empty', name: 'Teste2', orderHint: '8587' }]
+  }
+  const s = buildSnapshot({ plans: PLANS, tasks: TASKS, buckets: bucketsWithEmpty, hidden: ['p2'], tenantId: 'tid', now: 1000 })
   assert.equal(s.status, 'ready')
   const t1 = s.tasks.find((t) => t.id === 't1')
   const t2 = s.tasks.find((t) => t.id === 't2')
+  assert.equal(t1?.bucketId, 'b1')
   assert.equal(t1?.bucketName, 'Fazendo')
+  assert.ok(s.buckets?.some((b) => b.id === 'b1' && b.planId === 'p1' && b.name === 'Fazendo'))
+  assert.ok(s.buckets?.some((b) => b.id === 'b-empty' && b.planId === 'p1' && b.name === 'Teste2'))
   assert.equal(t1?.hasDescription, true)
   assert.equal(t1?.checklistItemCount, 3)
   assert.equal(t1?.activeChecklistItemCount, 1)
@@ -93,8 +100,16 @@ test('buildSnapshot junta buckets, mescla cards dos planos, conta atribuições 
 function fakeGraphFetch(calls: string[], planTasks: Record<string, any[]> = PLAN_TASKS): typeof fetch {
   return (async (url: any, init: any) => {
     const u = String(url)
-    calls.push(`${init?.method ?? 'GET'} ${u.replace('https://graph.microsoft.com/v1.0', '')}`)
-    assert.ok(!init?.method || init.method === 'GET', 'a fase 1 só faz GET')
+    const method = String(init?.method ?? 'GET').toUpperCase()
+    const pathOnly = u.replace('https://graph.microsoft.com/v1.0', '')
+    calls.push(`${method} ${pathOnly}`)
+    if (method !== 'GET') {
+      assert.equal(method, 'PATCH', 'a fase 2 só faz GET ou PATCH')
+      assert.match(pathOnly, /^\/planner\/tasks\/[^/]+(\/details)?$/)
+      const headers = (init?.headers ?? {}) as Record<string, string>
+      const ifMatch = headers['if-match'] ?? headers['If-Match']
+      assert.ok(typeof ifMatch === 'string' && ifMatch.trim().length > 0, 'PATCH exige header If-Match')
+    }
     const json = (value: any) => new Response(JSON.stringify(value), { status: 200, headers: { 'content-type': 'application/json' } })
     if (u.endsWith('/me/planner/plans')) return json({ value: PLANS })
     if (u.endsWith('/me/planner/tasks')) return json({ value: TASKS.slice(0, 2), '@odata.nextLink': 'https://graph.microsoft.com/v1.0/me/planner/tasks?page=2' })
@@ -122,7 +137,7 @@ test('lê planos, cards paginados e buckets só com GET', async () => {
     getAccessToken: async () => 'token-falso',
     start: async () => ({ url: 'x' }),
     status: async () => ({ status: 'idle' as const }),
-    info: async () => ({ clientId: 'c', tenantId: 't', connected: true, authorizedAt: 1, scopes: 'Tasks.Read', redirectUri: 'r', protection: 'os-keyring' }),
+    info: async () => ({ clientId: 'c', tenantId: 't', connected: true, authorizedAt: 1, scopes: 'Tasks.ReadWrite', redirectUri: 'r', protection: 'os-keyring' }),
     disconnect: async () => {},
     onConnected: () => {},
     close: () => {}
@@ -147,7 +162,7 @@ test('lê planos, cards paginados e buckets só com GET', async () => {
   await worker.deactivate()
 })
 
-test('auth monta URL do Entra com PKCE, escopo só leitura e sem client secret', async () => {
+test('auth monta URL do Entra com PKCE, escopo Tasks.ReadWrite e sem client secret', async () => {
   const store: Record<string, any> = {}
   const auth = createAuth({
     settings: { get: async (k) => store[k], set: async (k, v) => void (store[k] = v) },
@@ -160,7 +175,7 @@ test('auth monta URL do Entra com PKCE, escopo só leitura e sem client secret',
   assert.equal(u.searchParams.get('code_challenge_method'), 'S256')
   assert.equal(
     u.searchParams.get('scope'),
-    'https://graph.microsoft.com/Tasks.Read https://graph.microsoft.com/User.ReadBasic.All offline_access'
+    'https://graph.microsoft.com/Tasks.ReadWrite https://graph.microsoft.com/User.ReadBasic.All offline_access'
   )
   assert.equal(u.searchParams.get('redirect_uri'), 'http://localhost:43120/callback')
   assert.equal(u.searchParams.get('client_secret'), null)
@@ -232,7 +247,7 @@ function stubAuth(overrides: Partial<NonNullable<WorkerDeps['auth']>> = {}) {
     getAccessToken: async () => 'token-falso',
     start: async () => ({ url: 'x' }),
     status: async () => ({ status: 'idle' as const }),
-    info: async () => ({ clientId: 'c', tenantId: 't', connected: true, authorizedAt: 1, scopes: 'Tasks.Read', redirectUri: 'r', protection: 'os-keyring' }),
+    info: async () => ({ clientId: 'c', tenantId: 't', connected: true, authorizedAt: 1, scopes: 'Tasks.ReadWrite', redirectUri: 'r', protection: 'os-keyring' }),
     disconnect: async () => {},
     onConnected: () => {},
     close: () => {},
@@ -261,13 +276,13 @@ test('auth conclui callback PKCE, valida code_verifier, salva tokens e dispara o
       assert.equal(params.get('client_id'), CLIENT_ID)
       assert.equal(
         params.get('scope'),
-        'https://graph.microsoft.com/Tasks.Read https://graph.microsoft.com/User.ReadBasic.All offline_access'
+        'https://graph.microsoft.com/Tasks.ReadWrite https://graph.microsoft.com/User.ReadBasic.All offline_access'
       )
       const verifier = params.get('code_verifier') ?? ''
       const expected = createHash('sha256').update(verifier).digest('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
       assert.equal(expected, capturedChallenge)
       return new Response(
-        JSON.stringify({ access_token: 'at-1', refresh_token: 'rt-1', expires_in: 3600, scope: 'https://graph.microsoft.com/Tasks.Read' }),
+        JSON.stringify({ access_token: 'at-1', refresh_token: 'rt-1', expires_in: 3600, scope: 'https://graph.microsoft.com/Tasks.ReadWrite' }),
         { status: 200, headers: { 'content-type': 'application/json' } }
       )
     }) as any
@@ -337,7 +352,7 @@ test('auth renova token expirado, gira refresh_token e deduplica chamadas concor
         refresh_token: 'rt-1',
         expires_at: 100,
         authorized_at: 10,
-        scopes: 'Tasks.Read',
+        scopes: 'Tasks.ReadWrite',
         client_id: CLIENT_ID,
         tenant_id: TENANT_ID
       })
@@ -376,7 +391,7 @@ test('auth limpa tokens em invalid_grant e preserva tokens em falha de rede', as
         refresh_token: 'rt-1',
         expires_at: 100,
         authorized_at: 10,
-        scopes: 'Tasks.Read',
+        scopes: 'Tasks.ReadWrite',
         client_id: CLIENT_ID,
         tenant_id: TENANT_ID
       })
@@ -502,7 +517,7 @@ test('graph interpreta Retry-After em segundos e HTTP-date (429/503) e trata 403
     auth,
     fetchImpl: (async () => new Response('{}', { status: 403 })) as any
   })
-  await assert.rejects(() => g403.list('/me/planner/tasks'), (e: any) => e instanceof PlannerError && e.code === 'error' && /403.*Tasks\.Read/.test(e.message))
+  await assert.rejects(() => g403.list('/me/planner/tasks'), (e: any) => e instanceof PlannerError && e.code === 'error' && /403.*Tasks\.ReadWrite/.test(e.message))
 })
 
 test('worker preserva snapshot em cache em erro offline e throttling 429 sem sobrescrever storage', async () => {
@@ -519,7 +534,8 @@ test('worker preserva snapshot em cache em erro offline e throttling 429 sem sob
     get: async () => ({}),
     list: async () => {
       throw nextErr
-    }
+    },
+    patch: async () => null
   }
   const auth = stubAuth()
   const worker = await mountWorker({ default: (orca: any) => main.default(orca, { auth, graph }), deactivate: main.deactivate } as any, { host })
@@ -564,7 +580,8 @@ test('worker faz stale-while-revalidate devolvendo cache imediato e atualizando 
       if (path === '/me/planner/tasks') return TASKS
       const m = path.match(/plans\/([^/]+)\/buckets$/)
       return m ? (BUCKETS as any)[m[1]] ?? [] : []
-    }
+    },
+    patch: async () => null
   }
   const worker = await mountWorker({ default: (orca: any) => main.default(orca, { auth, graph, now: () => 200 }), deactivate: main.deactivate } as any, { host })
 
@@ -677,7 +694,7 @@ test('worker lê detalhes via GET, cacheia só em memória e limpa cache em refr
   const fetchImpl: typeof fetch = (async (url: any, init: any) => {
     const u = String(url)
     if (u.includes('/planner/tasks/')) {
-      assert.ok(!init?.method || init.method === 'GET', 'detalhes na fase 1 só fazem GET')
+      assert.ok(!init?.method || init.method === 'GET', 'leitura de detalhes só faz GET')
       calls.push(`${init?.method ?? 'GET'} ${u.replace('https://graph.microsoft.com/v1.0', '')}`)
       detailHits++
       return new Response(
@@ -788,78 +805,461 @@ test('worker pula planos ocultos, tolera falha de tasks de um plano e recarrega 
   await worker.deactivate()
 })
 
-test('buildSnapshot ordena buckets por orderHint, preserva buckets vazios, extrai assigneeIds e categorias', () => {
-  const s = buildSnapshot({
-    plans: [
-      { id: 'p1', title: 'Platform Team', container: { type: 'group' } },
-      { id: 'p2', title: 'Plano Vazio', container: { type: 'group' } }
-    ],
-    tasks: [
-      {
-        id: 't1',
-        title: 'Task 1',
-        planId: 'p1',
-        bucketId: 'b2',
-        percentComplete: 50,
-        priority: 1,
-        assignments: { 'u-me': { orderHint: ' !' }, 'u-ana': { orderHint: '8585!' } },
-        appliedCategories: { category3: true, category1: true, category2: false }
+test('graph.patch valida ETag/origem, envia If-Match, renova em 401 e mapeia 204/409/412', async () => {
+  let tokenCount = 0
+  let step = 0
+  const seen: { url: string; method: string; ifMatch?: string; body?: string }[] = []
+  const graph = createGraph({
+    auth: {
+      getAccessToken: async () => {
+        tokenCount++
+        return `tok-${tokenCount}`
       }
-    ],
-    buckets: {
-      p1: [
-        { id: 'b3', planId: 'p1', name: 'Concluído', orderHint: '8586' },
-        { id: 'b1', planId: 'p1', name: 'Backlog vazio', orderHint: '8584' },
-        { id: 'b2', planId: 'p1', name: 'Fazendo', orderHint: '8585' }
-      ],
-      p2: [{ id: 'b4', planId: 'p2', name: 'Sem cards ainda', orderHint: '8585' }]
     },
-    planDetails: {
-      p1: { categoryDescriptions: { category1: 'Infra', category3: 'Urgência', category4: '' } }
-    },
-    users: { 'u-me': 'Rafa Dev', 'u-ana': 'Ana Silva' },
-    me: { id: 'u-me', displayName: 'Rafa Dev' },
-    hidden: [],
-    tenantId: 'tid',
-    now: 5000
+    fetchImpl: (async (url: any, init: any) => {
+      const headers = (init?.headers ?? {}) as Record<string, string>
+      seen.push({ url: String(url), method: String(init?.method), ifMatch: headers['if-match'], body: init?.body })
+      step++
+      if (step === 1) return new Response(null, { status: 204 })
+      if (step === 2) return new Response('{}', { status: 401 })
+      if (step === 3) return new Response(JSON.stringify({ id: 't1', percentComplete: 100 }), { status: 200 })
+      if (step === 4) return new Response('{}', { status: 409 })
+      if (step === 5) return new Response('{}', { status: 412 })
+      return new Response('{}', { status: 403 })
+    }) as any
   })
 
-  assert.deepEqual(
-    (s.buckets ?? []).map((b) => [b.planId, b.id, b.name]),
-    [
-      ['p1', 'b1', 'Backlog vazio'],
-      ['p1', 'b2', 'Fazendo'],
-      ['p1', 'b3', 'Concluído'],
-      ['p2', 'b4', 'Sem cards ainda']
-    ]
-  )
-  assert.deepEqual(s.plans.find((p) => p.id === 'p1')?.categories, { category1: 'Infra', category3: 'Urgência' })
-  const t1 = s.tasks[0]
-  assert.equal(t1.bucketId, 'b2')
-  assert.equal(t1.bucketName, 'Fazendo')
-  assert.deepEqual(t1.assigneeIds, ['u-me', 'u-ana'])
-  assert.deepEqual(t1.assignees, [
-    { id: 'u-me', displayName: 'Rafa Dev', isMe: true },
-    { id: 'u-ana', displayName: 'Ana Silva' }
-  ])
-  assert.deepEqual(t1.appliedCategories, ['category1', 'category3'])
+  await assert.rejects(() => graph.patch('/planner/tasks/t1', '', { percentComplete: 100 }), (e: any) => e instanceof PlannerError && e.code === 'conflict')
+  await assert.rejects(() => graph.patch('https://evil.example.com/v1.0/planner/tasks/t1', 'W/"1"', { percentComplete: 100 }), /unexpected Graph origin/i)
+  assert.equal(tokenCount, 0)
+
+  assert.equal(await graph.patch('/planner/tasks/t1', 'W/"1"', { percentComplete: 50 }), null)
+  assert.equal(seen[0].ifMatch, 'W/"1"')
+
+  const retried = await graph.patch('/planner/tasks/t1', 'W/"2"', { percentComplete: 100 })
+  assert.equal(retried.percentComplete, 100)
+  assert.equal(seen.length, 3)
+
+  await assert.rejects(() => graph.patch('/planner/tasks/t1', 'W/"2"', { title: 'X' }), (e: any) => e instanceof PlannerError && e.code === 'conflict')
+  await assert.rejects(() => graph.patch('/planner/tasks/t1', 'W/"2"', { title: 'Y' }), (e: any) => e instanceof PlannerError && e.code === 'conflict')
+  await assert.rejects(() => graph.patch('/planner/tasks/t1', 'W/"2"', { title: 'Z' }), /403.*Tasks\.ReadWrite/)
 })
 
-test('worker resolve nomes via User.ReadBasic.All com cache em memória, deduplicação e sem persistir colegas em storage', async () => {
+test('buildTaskPatchBody e buildDetailsPatchBody validam campos e constroem payload do Graph', () => {
+  assert.deepEqual(
+    buildTaskPatchBody({ title: '  Novo título  ', percentComplete: 50, priority: 3, bucketId: 'b2', dueDateTime: null }),
+    { title: 'Novo título', percentComplete: 50, priority: 3, bucketId: 'b2', dueDateTime: null }
+  )
+  assert.throws(() => buildTaskPatchBody({}), /Nenhuma alteração/)
+  assert.throws(() => buildTaskPatchBody({ title: '   ' }), /branco/)
+  assert.throws(() => buildTaskPatchBody({ percentComplete: 25 as any }), /Status inválido/)
+  assert.throws(() => buildTaskPatchBody({ priority: 15 }), /Prioridade inválida/)
+  assert.throws(() => buildTaskPatchBody({ bucketId: ' ' }), /Bucket inválido/)
+  assert.throws(() => buildTaskPatchBody({ dueDateTime: 'nao-e-data' }), /Data de vencimento inválida/)
+
+  const detailsBody = buildDetailsPatchBody(
+    {
+      description: 'Notas atualizadas',
+      checklistItems: [
+        { id: 'c1', isChecked: true },
+        { id: 'c2', delete: true }
+      ],
+      addChecklistItem: { title: '  Revisar PR  ', isChecked: false }
+    },
+    [
+      { id: 'c1', title: 'A', isChecked: false, orderHint: '8585' },
+      { id: 'c2', title: 'B', isChecked: true, orderHint: '8586' }
+    ],
+    () => 'uuid-fixo'
+  )
+  assert.deepEqual(detailsBody, {
+    description: 'Notas atualizadas',
+    checklist: {
+      c1: { '@odata.type': '#microsoft.graph.plannerChecklistItem', isChecked: true },
+      c2: null,
+      'uuid-fixo': { '@odata.type': '#microsoft.graph.plannerChecklistItem', title: 'Revisar PR', isChecked: false, orderHint: '8586 !' }
+    }
+  })
+  assert.throws(() => buildDetailsPatchBody({}), /Nenhuma alteração/)
+  assert.throws(() => buildDetailsPatchBody({ addChecklistItem: { title: '  ' } }), /novo item/)
+})
+
+test('worker task.update envia PATCH com If-Match, recarrega em 409/412 e recupera ETag ausente', async () => {
   const calls: string[] = []
-  const userHits: Record<string, number> = {}
+  let serverTask: any = {
+    id: 't1',
+    title: 'Renovar certificado',
+    planId: 'p1',
+    bucketId: 'b1',
+    percentComplete: 50,
+    priority: 3,
+    dueDateTime: '2026-12-03T00:00:00Z',
+    '@odata.etag': 'W/"v1"',
+    assignments: { me: {} }
+  }
+  let forceConflictStatus: 409 | 412 | null = null
+
   const fetchImpl: typeof fetch = (async (url: any, init: any) => {
     const u = String(url)
-    const path = u.replace('https://graph.microsoft.com/v1.0', '')
-    calls.push(`${init?.method ?? 'GET'} ${path}`)
-    assert.ok(!init?.method || init.method === 'GET', 'somente GET')
+    const method = String(init?.method ?? 'GET').toUpperCase()
+    const pathOnly = u.replace('https://graph.microsoft.com/v1.0', '')
+    calls.push(`${method} ${pathOnly}`)
+    const json = (value: any, status = 200) => new Response(JSON.stringify(value), { status, headers: { 'content-type': 'application/json' } })
+
+    if (method === 'GET') {
+      if (pathOnly === '/me/planner/plans') return json({ value: [PLANS[0]] })
+      if (pathOnly === '/me/planner/tasks') return json({ value: [serverTask] })
+      if (pathOnly === '/planner/plans/p1/tasks') return json({ value: [serverTask] })
+      if (pathOnly === '/planner/plans/p1/buckets') return json({ value: BUCKETS.p1 })
+      if (pathOnly === '/planner/tasks/t1') return json(serverTask)
+      return new Response('{}', { status: 404 })
+    }
+
+    assert.equal(method, 'PATCH')
+    assert.equal(pathOnly, '/planner/tasks/t1')
+    const headers = (init?.headers ?? {}) as Record<string, string>
+    assert.ok(headers['if-match'])
+
+    if (forceConflictStatus) {
+      const status = forceConflictStatus
+      forceConflictStatus = null
+      serverTask = { ...serverTask, title: 'Alterado no Planner web', bucketId: 'b2', '@odata.etag': `W/"${status}"` }
+      return new Response('{}', { status })
+    }
+
+    assert.equal(headers['if-match'], serverTask['@odata.etag'])
+    const body = JSON.parse(String(init.body))
+    serverTask = { ...serverTask, ...body, '@odata.etag': 'W/"v2"' }
+    return new Response(null, { status: 204 })
+  }) as any
+
+  const auth = stubAuth()
+  const graph = createGraph({ auth, fetchImpl })
+  const host = mockHost({ settings: { tenantId: 't' } })
+  const worker = await mountWorker({ default: (orca: any) => main.default(orca, { auth, graph, now: () => 100 }), deactivate: main.deactivate } as any, { host })
+
+  await worker.request('planner.get', { refresh: true })
+  const ok: any = await worker.request('task.update', {
+    id: 't1',
+    patch: { title: '  Certificado renovado  ', bucketId: 'b2', percentComplete: 100, priority: 1, dueDateTime: null }
+  })
+  assert.equal(ok.conflict, undefined)
+  assert.equal(ok.task.title, 'Certificado renovado')
+  assert.equal(ok.task.bucketId, 'b2')
+  assert.equal(ok.task.bucketName, 'A fazer')
+  assert.equal(ok.task.percentComplete, 100)
+  assert.equal(ok.task.etag, 'W/"v2"')
+  assert.equal(ok.task.assignedToMe, true)
+  assert.equal((host.data().storage.snapshot as any).tasks[0].title, 'Certificado renovado')
+
+  // Simula alteração concorrente no Planner web -> 409 e 412 recarregam o estado do servidor sem sobrescrever.
+  forceConflictStatus = 409
+  const c409: any = await worker.request('task.update', { id: 't1', patch: { title: 'Tentativa obsoleta' } })
+  assert.equal(c409.conflict, true)
+  assert.equal(c409.task.title, 'Alterado no Planner web')
+  assert.equal(c409.task.etag, 'W/"409"')
+
+  forceConflictStatus = 412
+  const c412: any = await worker.request('task.update', { id: 't1', patch: { title: 'Outra tentativa' } })
+  assert.equal(c412.conflict, true)
+  assert.equal(c412.task.etag, 'W/"412"')
+
+  // Sem ETag em snapshot antigo em cache, re-lê o card antes de mutar.
+  const cachedSnap = host.data().storage.snapshot as any
+  delete cachedSnap.tasks[0].etag
+  await worker.deactivate()
+
+  const hostLegacy = mockHost({ settings: { tenantId: 't' }, storage: { snapshot: cachedSnap } })
+  const callsBeforePatch = calls.length
+  const worker2 = await mountWorker({ default: (orca: any) => main.default(orca, { auth, graph, now: () => 200 }), deactivate: main.deactivate } as any, { host: hostLegacy })
+  const hydrated: any = await worker2.request('task.update', { id: 't1', patch: { priority: 9 } })
+  assert.equal(hydrated.conflict, true)
+  assert.equal(hydrated.task.etag, 'W/"412"')
+  assert.equal(calls.slice(callsBeforePatch).filter((c) => c.startsWith('PATCH ')).length, 0)
+  await worker2.deactivate()
+})
+
+test('worker task.details.update atualiza descrição e checklist com ETag, sincroniza snapshot e trata 409', async () => {
+  let serverDetails: any = {
+    '@odata.etag': 'W/"d1"',
+    description: 'Notas v1',
+    checklist: {
+      c1: { title: 'Item 1', isChecked: false, orderHint: '8585' },
+      c2: { title: 'Item 2', isChecked: true, orderHint: '8586' }
+    }
+  }
+  let next409 = false
+
+  const fetchImpl: typeof fetch = (async (url: any, init: any) => {
+    const u = String(url)
+    const method = String(init?.method ?? 'GET').toUpperCase()
+    const pathOnly = u.replace('https://graph.microsoft.com/v1.0', '')
+    const json = (value: any, status = 200) => new Response(JSON.stringify(value), { status, headers: { 'content-type': 'application/json' } })
+    if (method === 'GET') {
+      if (pathOnly === '/me/planner/plans') return json({ value: [PLANS[0]] })
+      if (pathOnly === '/me/planner/tasks') return json({ value: [{ ...TASKS[0], '@odata.etag': 'W/"t1"' }] })
+      if (pathOnly === '/planner/plans/p1/tasks') return json({ value: [{ ...TASKS[0], '@odata.etag': 'W/"t1"' }] })
+      if (pathOnly === '/planner/plans/p1/buckets') return json({ value: BUCKETS.p1 })
+      if (pathOnly === '/planner/tasks/t1/details') return json(serverDetails)
+      return new Response('{}', { status: 404 })
+    }
+    assert.equal(method, 'PATCH')
+    assert.equal(pathOnly, '/planner/tasks/t1/details')
+    const headers = (init?.headers ?? {}) as Record<string, string>
+    assert.equal(headers['if-match'], serverDetails['@odata.etag'])
+    if (next409) {
+      next409 = false
+      serverDetails = { ...serverDetails, description: 'Mudou no Planner', '@odata.etag': 'W/"d3"' }
+      return new Response('{}', { status: 409 })
+    }
+    const patch = JSON.parse(String(init.body))
+    const nextChecklist = { ...serverDetails.checklist }
+    for (const [k, v] of Object.entries<any>(patch.checklist ?? {})) {
+      if (v === null) delete nextChecklist[k]
+      else nextChecklist[k] = { ...(nextChecklist[k] ?? {}), ...v }
+    }
+    serverDetails = {
+      '@odata.etag': 'W/"d2"',
+      description: patch.description ?? serverDetails.description,
+      checklist: nextChecklist
+    }
+    return new Response(null, { status: 204 })
+  }) as any
+
+  const auth = stubAuth()
+  const graph = createGraph({ auth, fetchImpl })
+  const host = mockHost({ settings: { tenantId: 't' } })
+  const worker = await mountWorker({ default: (orca: any) => main.default(orca, { auth, graph, now: () => 300 }), deactivate: main.deactivate } as any, { host })
+
+  await worker.request('planner.get', { refresh: true })
+  const d0: any = await worker.request('task.details', { id: 't1' })
+  assert.equal(d0.etag, 'W/"d1"')
+
+  const res: any = await worker.request('task.details.update', {
+    id: 't1',
+    patch: {
+      description: 'Notas v2',
+      checklistItems: [
+        { id: 'c1', isChecked: true },
+        { id: 'c2', delete: true }
+      ],
+      addChecklistItem: { title: 'Item 3', isChecked: false }
+    }
+  })
+  assert.equal(res.conflict, undefined)
+  assert.equal(res.details.etag, 'W/"d2"')
+  assert.equal(res.details.description, 'Notas v2')
+  assert.deepEqual(
+    res.details.checklist.map((c: any) => [c.title, c.isChecked]),
+    [
+      ['Item 1', true],
+      ['Item 3', false]
+    ]
+  )
+  const snapTask = (host.data().storage.snapshot as any).tasks[0]
+  assert.equal(snapTask.checklistItemCount, 2)
+  assert.equal(snapTask.activeChecklistItemCount, 1)
+
+  next409 = true
+  const conflictRes: any = await worker.request('task.details.update', { id: 't1', patch: { description: 'Sobrescreveria' } })
+  assert.equal(conflictRes.conflict, true)
+  assert.equal(conflictRes.details.description, 'Mudou no Planner')
+  assert.equal(conflictRes.details.etag, 'W/"d3"')
+  await worker.deactivate()
+})
+
+test('worker busca buckets de plano visível sem cards e preserva buckets em cache quando /buckets sofre 429', async () => {
+  const calls: string[] = []
+  let failP1Buckets = false
+  const plans = [...PLANS, { id: 'pEmpty', title: 'Plano Vazio', container: { type: 'group' } }]
+  const fetchImpl: typeof fetch = (async (url: any, init: any) => {
+    const pathOnly = String(url).replace('https://graph.microsoft.com/v1.0', '')
+    calls.push(`${init?.method ?? 'GET'} ${pathOnly}`)
+    const json = (value: any, status = 200) => new Response(JSON.stringify(value), { status, headers: { 'content-type': 'application/json' } })
+    if (pathOnly === '/me/planner/plans') return json({ value: plans })
+    if (pathOnly === '/me/planner/tasks') return json({ value: TASKS })
+    if (pathOnly === '/planner/plans/p1/buckets') {
+      if (failP1Buckets) return new Response('{}', { status: 429, headers: { 'retry-after': '10' } })
+      return json({ value: BUCKETS.p1 })
+    }
+    if (pathOnly === '/planner/plans/pEmpty/buckets') {
+      return json({ value: [{ id: 'b-empty-plan', name: 'Teste2', orderHint: '8585' }] })
+    }
+    const mt = pathOnly.match(/^\/planner\/plans\/([^/]+)\/tasks$/)
+    if (mt) return json({ value: PLAN_TASKS[mt[1] as keyof typeof PLAN_TASKS] ?? [] })
+    const mb = pathOnly.match(/^\/planner\/plans\/([^/]+)\/buckets$/)
+    if (mb) return json({ value: (BUCKETS as any)[mb[1]] ?? [] })
+    return new Response('{}', { status: 404 })
+  }) as any
+
+  const auth = stubAuth()
+  const graph = createGraph({ auth, fetchImpl })
+  const host = mockHost({ settings: { tenantId: 't' } })
+  const worker = await mountWorker({ default: (orca: any) => main.default(orca, { auth, graph, now: () => 400 }), deactivate: main.deactivate } as any, { host })
+
+  const s1: any = await worker.request('planner.get', { refresh: true })
+  assert.ok(calls.includes('GET /planner/plans/pEmpty/buckets'))
+  assert.ok(s1.buckets.some((b: any) => b.planId === 'pEmpty' && b.name === 'Teste2'))
+
+  failP1Buckets = true
+  const s2: any = await worker.request('planner.get', { refresh: true })
+  assert.equal(s2.status, 'ready')
+  assert.ok(s2.buckets.some((b: any) => b.id === 'b1' && b.planId === 'p1' && b.name === 'Fazendo'))
+  assert.equal(s2.tasks.find((t: any) => t.id === 't1')?.bucketName, 'Fazendo')
+  await worker.deactivate()
+})
+
+test('worker plan.buckets traz buckets vazios novos, renomeia cards e preserva outros planos', async () => {
+  let p1Buckets: { id: string; name: string; orderHint?: string }[] = [...BUCKETS.p1]
+  const baseFetch = fakeGraphFetch([])
+  const fetchImpl: typeof fetch = (async (url: any, init: any) => {
+    const pathOnly = String(url).replace('https://graph.microsoft.com/v1.0', '')
+    if (pathOnly === '/planner/plans/p1/buckets') {
+      return new Response(JSON.stringify({ value: p1Buckets }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' }
+      })
+    }
+    return baseFetch(url, init)
+  }) as any
+
+  const auth = stubAuth()
+  const graph = createGraph({ auth, fetchImpl })
+  const host = mockHost({ settings: { tenantId: 't' } })
+  const worker = await mountWorker({ default: (orca: any) => main.default(orca, { auth, graph, now: () => 500 }), deactivate: main.deactivate } as any, { host })
+
+  await worker.request('planner.get', { refresh: true })
+  await assert.rejects(() => worker.request('plan.buckets', { planId: '   ' }), /inválido/i)
+
+  p1Buckets = [
+    { id: 'b1', name: 'Em execução', orderHint: '8585' },
+    { id: 'b2', name: 'A fazer', orderHint: '8586' },
+    { id: 'b-new', name: 'Teste2', orderHint: '8587' }
+  ]
+  const postsBefore = worker.posts.length
+  const returned: any[] = await worker.request('plan.buckets', { planId: 'p1' })
+  assert.deepEqual(
+    returned.map((b) => [b.id, b.planId, b.name]),
+    [
+      ['b1', 'p1', 'Em execução'],
+      ['b2', 'p1', 'A fazer'],
+      ['b-new', 'p1', 'Teste2']
+    ]
+  )
+
+  const cachedSnap = host.data().storage.snapshot as any
+  assert.ok(cachedSnap.buckets.some((b: any) => b.id === 'b-new' && b.name === 'Teste2'))
+  assert.ok(cachedSnap.buckets.some((b: any) => b.id === 'b3' && b.planId === 'p2'))
+  assert.equal(cachedSnap.tasks.find((t: any) => t.id === 't1')?.bucketName, 'Em execução')
+  assert.equal(worker.posts.length, postsBefore + 1)
+  await worker.deactivate()
+})
+
+test('worker task.update respeita input.etag após polling em segundo plano e retorna conflict 409 sem sobrescrever', async () => {
+  const patchIfMatchHeaders: string[] = []
+  let serverTask: any = {
+    id: 't1',
+    title: 'Título visto no painel',
+    planId: 'p1',
+    bucketId: 'b1',
+    percentComplete: 0,
+    priority: 5,
+    dueDateTime: null,
+    '@odata.etag': 'W/"v1"',
+    assignments: { me: {} }
+  }
+
+  const fetchImpl: typeof fetch = (async (url: any, init: any) => {
+    const method = String(init?.method ?? 'GET').toUpperCase()
+    const pathOnly = String(url).replace('https://graph.microsoft.com/v1.0', '')
+    const json = (value: any, status = 200) => new Response(JSON.stringify(value), { status, headers: { 'content-type': 'application/json' } })
+    if (method === 'GET') {
+      if (pathOnly === '/me/planner/plans') return json({ value: [PLANS[0]] })
+      if (pathOnly === '/me/planner/tasks') return json({ value: [serverTask] })
+      if (pathOnly === '/planner/plans/p1/tasks') return json({ value: [serverTask] })
+      if (pathOnly === '/planner/plans/p1/buckets') return json({ value: BUCKETS.p1 })
+      if (pathOnly === '/planner/tasks/t1') return json(serverTask)
+      return new Response('{}', { status: 404 })
+    }
+    assert.equal(method, 'PATCH')
+    const headers = (init?.headers ?? {}) as Record<string, string>
+    const ifMatch = headers['if-match'] ?? ''
+    patchIfMatchHeaders.push(ifMatch)
+    if (ifMatch !== serverTask['@odata.etag']) {
+      return new Response('{}', { status: 409 })
+    }
+    const body = JSON.parse(String(init.body))
+    serverTask = { ...serverTask, ...body, '@odata.etag': 'W/"v3"' }
+    return new Response(null, { status: 204 })
+  }) as any
+
+  const auth = stubAuth()
+  const graph = createGraph({ auth, fetchImpl })
+  const host = mockHost({ settings: { tenantId: 't' } })
+  const worker = await mountWorker({ default: (orca: any) => main.default(orca, { auth, graph, now: () => 600 }), deactivate: main.deactivate } as any, { host })
+
+  const s1: any = await worker.request('planner.get', { refresh: true })
+  const panelSeenEtag = s1.tasks[0].etag
+  assert.equal(panelSeenEtag, 'W/"v1"')
+
+  // Edição externa no Planner seguida de polling que já atualizou o snapshot do worker para W/"v2".
+  serverTask = { ...serverTask, title: 'Título externo v2', '@odata.etag': 'W/"v2"' }
+  const s2: any = await worker.request('planner.get', { refresh: true })
+  assert.equal(s2.tasks[0].etag, 'W/"v2"')
+
+  const res: any = await worker.request('task.update', {
+    id: 't1',
+    etag: panelSeenEtag,
+    patch: { title: 'Sobrescreveria v2 se usasse currentTask.etag' }
+  })
+  assert.deepEqual(patchIfMatchHeaders, ['W/"v1"'])
+  assert.equal(res.conflict, true)
+  assert.equal(res.task.title, 'Título externo v2')
+  assert.equal(res.task.etag, 'W/"v2"')
+  await worker.deactivate()
+})
+
+test('graph.getPhoto valida origem, content-type (jpeg/png), limite de 64 KB e degrada em 404/403', async () => {
+  const pngBytes = Uint8Array.from([137, 80, 78, 71, 13, 10, 26, 10])
+  let step = 0
+  const graph = createGraph({
+    auth: { getAccessToken: async () => 'tok' },
+    fetchImpl: (async () => {
+      step++
+      if (step === 1) return new Response(pngBytes, { status: 200, headers: { 'content-type': 'image/png' } })
+      if (step === 2) return new Response(pngBytes, { status: 200, headers: { 'content-type': 'image/jpeg; charset=binary' } })
+      if (step === 3) return new Response('<svg/>', { status: 200, headers: { 'content-type': 'image/svg+xml' } })
+      if (step === 4) return new Response(new Uint8Array(65 * 1024), { status: 200, headers: { 'content-type': 'image/png' } })
+      if (step === 5) return new Response('', { status: 404 })
+      return new Response('', { status: 403 })
+    }) as any
+  })
+
+  await assert.rejects(() => graph.getPhoto('https://evil.example.com/me/photos/48x48/$value'), /unexpected Graph origin/i)
+  const p1 = await graph.getPhoto('/me/photos/48x48/$value')
+  assert.ok(p1?.startsWith('data:image/png;base64,'))
+  const p2 = await graph.getPhoto('/users/u1/photos/48x48/$value')
+  assert.ok(p2?.startsWith('data:image/jpeg;base64,'))
+  assert.equal(await graph.getPhoto('/users/u2/photos/48x48/$value'), null) // SVG recusado
+  assert.equal(await graph.getPhoto('/users/u3/photos/48x48/$value'), null) // > 64 KB recusado
+  assert.equal(await graph.getPhoto('/users/u4/photos/48x48/$value'), null) // 404
+  assert.equal(await graph.getPhoto('/users/u5/photos/48x48/$value'), null) // 403
+})
+
+test('worker resolve nomes e fotos 48x48 em memória, deduplica chamadas e nunca persiste nomes/fotos em storage:own', async () => {
+  const pngBytes = Uint8Array.from([137, 80, 78, 71, 13, 10, 26, 10])
+  const hits: Record<string, number> = {}
+  const calls: string[] = []
+  const fetchImpl: typeof fetch = (async (url: any, init: any) => {
+    const path = String(url).replace('https://graph.microsoft.com/v1.0', '')
+    const method = String(init?.method ?? 'GET').toUpperCase()
+    calls.push(`${method} ${path}`)
+    assert.equal(method, 'GET')
     const json = (v: any) => new Response(JSON.stringify(v), { status: 200, headers: { 'content-type': 'application/json' } })
     if (path === '/me/planner/plans') return json({ value: [{ id: 'p1', title: 'Time', container: { type: 'group' } }] })
     if (path === '/me/planner/tasks') {
       return json({
-        value: [
-          { id: 't1', title: 'Minha tarefa', planId: 'p1', bucketId: 'b1', percentComplete: 0, priority: 5, assignments: { 'u-me': {} } }
-        ]
+        value: [{ id: 't1', title: 'Minha tarefa', planId: 'p1', bucketId: 'b1', percentComplete: 0, priority: 5, assignments: { 'u-me': {} } }]
       })
     }
     if (path === '/planner/plans/p1/tasks') {
@@ -870,15 +1270,23 @@ test('worker resolve nomes via User.ReadBasic.All com cache em memória, dedupli
         ]
       })
     }
-    if (path === '/planner/plans/p1/buckets') return json({ value: [{ id: 'b1', planId: 'p1', name: 'Fazendo', orderHint: '8585' }] })
+    if (path === '/planner/plans/p1/buckets') return json({ value: [{ id: 'b1', planId: 'p1', name: 'Fazendo', orderHint: '8585', '@odata.etag': 'W/"b1"' }] })
     if (path === '/planner/plans/p1/details') return json({ categoryDescriptions: { category1: 'Backend' } })
     if (path.startsWith('/me?')) {
-      userHits['me'] = (userHits['me'] ?? 0) + 1
+      hits.me = (hits.me ?? 0) + 1
       return json({ id: 'u-me', displayName: 'Pessoa Logada' })
     }
+    if (path === '/me/photos/48x48/$value') {
+      hits.mePhoto = (hits.mePhoto ?? 0) + 1
+      return new Response(pngBytes, { status: 200, headers: { 'content-type': 'image/png' } })
+    }
     if (path.startsWith('/users/u-ana?')) {
-      userHits['u-ana'] = (userHits['u-ana'] ?? 0) + 1
+      hits.ana = (hits.ana ?? 0) + 1
       return json({ id: 'u-ana', displayName: 'Ana Silva' })
+    }
+    if (path === '/users/u-ana/photos/48x48/$value') {
+      hits.anaPhoto = (hits.anaPhoto ?? 0) + 1
+      return new Response(pngBytes, { status: 200, headers: { 'content-type': 'image/png' } })
     }
     return new Response('{}', { status: 404 })
   }) as any
@@ -889,64 +1297,49 @@ test('worker resolve nomes via User.ReadBasic.All com cache em memória, dedupli
   const worker = await mountWorker({ default: (orca: any) => main.default(orca, { auth, graph, now: () => 100 }), deactivate: main.deactivate } as any, { host })
 
   const s1: any = await worker.request('planner.get', { refresh: true })
-  assert.equal(s1.status, 'ready')
-  assert.equal(s1.meId, 'u-me')
   assert.equal(s1.meDisplayName, 'Pessoa Logada')
-  assert.equal(userHits['me'], 1)
-  assert.equal(userHits['u-ana'], 1)
-  assert.deepEqual(
-    s1.tasks.find((t: any) => t.id === 't1')?.assignees,
-    [
-      { id: 'u-me', displayName: 'Pessoa Logada', isMe: true },
-      { id: 'u-ana', displayName: 'Ana Silva' }
-    ]
-  )
+  assert.ok(s1.mePhotoDataUrl?.startsWith('data:image/png;base64,'))
+  assert.equal(s1.buckets[0].etag, 'W/"b1"')
+  assert.equal(s1.plans[0].categories.category1, 'Backend')
+  assert.ok(s1.tasks.find((t: any) => t.id === 't1')?.assignees?.[1]?.photoDataUrl?.startsWith('data:image/png;base64,'))
 
-  // Privacidade (ADR-004): nomes de colegas NÃO devem ser gravados em storage:own.
+  // Privacidade: nem nomes nem fotos podem ir para storage:own.
   const storedSnap: any = host.data().storage.snapshot
   assert.equal(storedSnap.meDisplayName, undefined)
+  assert.equal(storedSnap.mePhotoDataUrl, undefined)
   assert.equal(storedSnap.tasks[0].assignees, undefined)
-  assert.deepEqual(storedSnap.tasks[0].assigneeIds, ['u-me', 'u-ana'])
+  assert.equal(JSON.stringify(storedSnap).includes('data:image/'), false)
 
-  // Segundo refresh usa cache de perfis em memória (não consulta /me nem /users/u-ana novamente).
-  const s2: any = await worker.request('planner.get', { refresh: true })
-  assert.equal(userHits['me'], 1)
-  assert.equal(userHits['u-ana'], 1)
-  assert.equal(s2.tasks.find((t: any) => t.id === 't2')?.assignees?.[0]?.displayName, 'Ana Silva')
-  assert.ok(calls.every((c) => c.startsWith('GET ')))
+  // Cache em memória evita chamadas duplicadas no segundo refresh.
+  await worker.request('planner.get', { refresh: true })
+  assert.equal(hits.me, 1)
+  assert.equal(hits.mePhoto, 1)
+  assert.equal(hits.ana, 1)
+  assert.equal(hits.anaPhoto, 1)
   await worker.deactivate()
 })
 
-test('worker degrada graciosamente quando /users retorna 403 (sem User.ReadBasic.All) usando fallback por ID', async () => {
+test('worker degrada graciosamente em 403 no /me e /users sem quebrar carga de tarefas', async () => {
   let user403Calls = 0
-  const calls: string[] = []
-  const fetchImpl: typeof fetch = (async (url: any, init: any) => {
-    const u = String(url)
-    const path = u.replace('https://graph.microsoft.com/v1.0', '')
-    calls.push(`${init?.method ?? 'GET'} ${path}`)
+  const fetchImpl: typeof fetch = (async (url: any) => {
+    const path = String(url).replace('https://graph.microsoft.com/v1.0', '')
     const json = (v: any) => new Response(JSON.stringify(v), { status: 200, headers: { 'content-type': 'application/json' } })
     if (path === '/me/planner/plans') return json({ value: [{ id: 'p1', title: 'Time', container: { type: 'group' } }] })
     if (path === '/me/planner/tasks') {
-      return json({
-        value: [{ id: 't1', title: 'Minha', planId: 'p1', bucketId: 'b1', percentComplete: 0, priority: 5, assignments: { 'me-guid-1234': {} } }]
-      })
+      return json({ value: [{ id: 't1', title: 'Minha', planId: 'p1', bucketId: 'b1', percentComplete: 0, priority: 5, assignments: { 'me-guid-1234': {} } }] })
     }
     if (path === '/planner/plans/p1/tasks') {
       return json({
         value: [
           { id: 't1', title: 'Minha', planId: 'p1', bucketId: 'b1', percentComplete: 0, priority: 5, assignments: { 'me-guid-1234': {} } },
-          { id: 't2', title: 'Colega A', planId: 'p1', bucketId: 'b1', percentComplete: 0, priority: 5, assignments: { 'abcdef12-3456-7890': {} } },
-          { id: 't3', title: 'Colega B', planId: 'p1', bucketId: 'b1', percentComplete: 0, priority: 5, assignments: { '99887766-5544-3322': {} } }
+          { id: 't2', title: 'Colega', planId: 'p1', bucketId: 'b1', percentComplete: 0, priority: 5, assignments: { 'abcdef12-3456-7890': {} } }
         ]
       })
     }
     if (path === '/planner/plans/p1/buckets') return json({ value: [{ id: 'b1', planId: 'p1', name: 'A fazer', orderHint: '8585' }] })
     if (path.startsWith('/me?') || path.startsWith('/users/')) {
       user403Calls++
-      return new Response(JSON.stringify({ error: { code: 'Authorization_RequestDenied' } }), {
-        status: 403,
-        headers: { 'content-type': 'application/json' }
-      })
+      return new Response('{}', { status: 403, headers: { 'content-type': 'application/json' } })
     }
     return new Response('{}', { status: 404 })
   }) as any
@@ -958,56 +1351,108 @@ test('worker degrada graciosamente quando /users retorna 403 (sem User.ReadBasic
 
   const s: any = await worker.request('planner.get', { refresh: true })
   assert.equal(s.status, 'ready')
-  assert.equal(s.tasks.length, 3)
-  // Para imediatamente no primeiro 403 sem bombardear /users/{id}.
   assert.equal(user403Calls, 1)
-  // Infere meId pela tarefa atribuída apenas ao usuário logado.
   assert.equal(s.meId, 'me-guid-1234')
-  assert.equal(s.tasks.find((t: any) => t.id === 't1')?.assignees?.[0]?.displayName, 'Você')
   assert.equal(s.tasks.find((t: any) => t.id === 't2')?.assignees?.[0]?.displayName, 'Usuário abcdef12')
-  assert.ok(calls.every((c) => c.startsWith('GET ')))
   await worker.deactivate()
 })
 
-test('worker preserva buckets em cache quando /planner/plans/{id}/buckets retorna 429 após carga válida', async () => {
-  let throttleBuckets = false
-  const calls: string[] = []
-  const baseFetch = fakeGraphFetch(calls)
+test('worker bucket.update, board.prefs e allowlist HTTP (somente GET e PATCH em tasks/details/buckets)', async () => {
+  const seenCalls: { method: string; path: string; ifMatch?: string }[] = []
+  let serverBucket: any = { id: 'b2', planId: 'p1', name: 'A fazer', orderHint: '8586', '@odata.etag': 'W/"bk1"' }
+  let force409 = false
+
   const fetchImpl: typeof fetch = (async (url: any, init: any) => {
-    const u = String(url)
-    if (throttleBuckets && u.includes('/plans/p1/buckets')) {
-      calls.push(`${init?.method ?? 'GET'} /planner/plans/p1/buckets`)
-      return new Response(JSON.stringify({ error: { message: 'Too Many Requests' } }), {
-        status: 429,
-        headers: { 'content-type': 'application/json', 'retry-after': '15' }
-      })
+    const method = String(init?.method ?? 'GET').toUpperCase()
+    const path = String(url).replace('https://graph.microsoft.com/v1.0', '')
+    const headers = (init?.headers ?? {}) as Record<string, string>
+    seenCalls.push({ method, path, ifMatch: headers['if-match'] })
+    // Enforce allowlist HTTP v0.3.0
+    if (method !== 'GET') {
+      assert.equal(method, 'PATCH', 'somente GET e PATCH são permitidos')
+      assert.ok(
+        /^\/planner\/(tasks\/[^/]+(\/details)?|buckets\/[^/]+)$/.test(path),
+        `PATCH fora da allowlist: ${path}`
+      )
+      assert.ok(headers['if-match'], 'todo PATCH exige If-Match ETag')
     }
-    return baseFetch(url, init)
+
+    const json = (v: any) => new Response(JSON.stringify(v), { status: 200, headers: { 'content-type': 'application/json' } })
+    if (method === 'GET') {
+      if (path === '/me/planner/plans') return json({ value: [PLANS[0]] })
+      if (path === '/me/planner/tasks') return json({ value: [TASKS[0]] })
+      if (path === '/planner/plans/p1/tasks') return json({ value: [TASKS[0]] })
+      if (path === '/planner/plans/p1/buckets') {
+        return json({
+          value: [
+            { id: 'b1', planId: 'p1', name: 'Fazendo', orderHint: '8585', '@odata.etag': 'W/"bk0"' },
+            serverBucket
+          ]
+        })
+      }
+      if (path === '/planner/buckets/b2') return json(serverBucket)
+      return new Response('{}', { status: 404 })
+    }
+
+    if (force409) {
+      force409 = false
+      serverBucket = { ...serverBucket, orderHint: '8583', '@odata.etag': 'W/"bk3"' }
+      return new Response('{}', { status: 409 })
+    }
+    const body = JSON.parse(String(init.body))
+    serverBucket = { ...serverBucket, ...body, orderHint: '8584', '@odata.etag': 'W/"bk2"' }
+    return new Response(null, { status: 204 })
   }) as any
+
+  assert.deepEqual(
+    buildTaskPatchBody({
+      startDateTime: '2026-12-01T00:00:00Z',
+      orderHint: ' 8585!',
+      assignments: { 'u-ana': { '@odata.type': '#microsoft.graph.plannerAssignment', orderHint: ' !' }, 'u-me': null }
+    }),
+    {
+      startDateTime: '2026-12-01T00:00:00Z',
+      orderHint: ' 8585!',
+      assignments: { 'u-ana': { '@odata.type': '#microsoft.graph.plannerAssignment', orderHint: ' !' }, 'u-me': null }
+    }
+  )
+  assert.deepEqual(buildBucketPatchBody({ orderHint: ' 8585!' }), { orderHint: ' 8585!' })
+  assert.throws(() => buildBucketPatchBody({}), /Nenhuma alteração/)
 
   const auth = stubAuth()
   const graph = createGraph({ auth, fetchImpl })
   const host = mockHost({ settings: { tenantId: 't' } })
-  let tick = 100
-  const worker = await mountWorker({ default: (orca: any) => main.default(orca, { auth, graph, now: () => (tick += 100) }), deactivate: main.deactivate } as any, { host })
+  const worker = await mountWorker({ default: (orca: any) => main.default(orca, { auth, graph, now: () => 700 }), deactivate: main.deactivate } as any, { host })
 
-  const s1: any = await worker.request('planner.get', { refresh: true })
-  assert.equal(s1.status, 'ready')
+  await worker.request('planner.get', { refresh: true })
+  const moved: any = await worker.request('bucket.update', { id: 'b2', etag: 'W/"bk1"', patch: { orderHint: ' 8585!' } })
+  assert.equal(moved.conflict, undefined)
+  assert.equal(moved.bucket.etag, 'W/"bk2"')
+  const storedBuckets = (host.data().storage.snapshot as any).buckets
   assert.deepEqual(
-    s1.buckets.filter((b: any) => b.planId === 'p1').map((b: any) => b.id),
+    storedBuckets.map((b: any) => b.id),
     ['b2', 'b1']
   )
-  assert.equal(s1.tasks.find((t: any) => t.id === 't1')?.bucketName, 'Fazendo')
 
-  throttleBuckets = true
-  const s2: any = await worker.request('planner.get', { refresh: true })
-  assert.equal(s2.status, 'ready')
-  assert.equal(s2.fetchedAt, 300)
-  assert.deepEqual(
-    s2.buckets.filter((b: any) => b.planId === 'p1').map((b: any) => b.id),
-    ['b2', 'b1']
-  )
-  assert.equal(s2.tasks.find((t: any) => t.id === 't1')?.bucketName, 'Fazendo')
-  assert.ok(calls.every((c) => c.startsWith('GET ')))
+  force409 = true
+  const conflictBucket: any = await worker.request('bucket.update', { id: 'b2', etag: 'W/"bk2"', patch: { orderHint: '8585 !' } })
+  assert.equal(conflictBucket.conflict, true)
+  assert.equal(conflictBucket.bucket.etag, 'W/"bk3"')
+
+  // Persistência de preferências do dashboard em storage:own
+  assert.deepEqual(await worker.request('board.prefs.get'), {})
+  const savedPrefs: any = await worker.request('board.prefs.set', {
+    viewMode: 'list',
+    groupBy: 'assignee',
+    filters: { planId: 'p1', assignee: 'user:u-ana', status: 'all' },
+    sortColumn: 'title',
+    sortDirection: 'desc',
+    assigneeColumnOrder: ['assignee:u-ana', 'assignee:me']
+  })
+  assert.equal(savedPrefs.viewMode, 'list')
+  assert.equal(savedPrefs.groupBy, 'assignee')
+  assert.deepEqual(await worker.request('board.prefs.get'), savedPrefs)
+
+  assert.ok(seenCalls.some((c) => c.method === 'PATCH' && c.path === '/planner/buckets/b2' && c.ifMatch === 'W/"bk1"'))
   await worker.deactivate()
 })

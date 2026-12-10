@@ -10,9 +10,9 @@ import { createHash, randomBytes } from 'node:crypto'
 import { createServer, type Server } from 'node:http'
 import type { AuthInfo, LoginStatus } from './protocol'
 
-/** Somente leitura (v0.2.0): tarefas do Planner + perfil básico para nomes em "Atribuído a". */
+/** Leitura/escrita delegada no Planner + perfil básico (nomes/fotos) sem escopos amplos *.All. */
 export const SCOPES = [
-  'https://graph.microsoft.com/Tasks.Read',
+  'https://graph.microsoft.com/Tasks.ReadWrite',
   'https://graph.microsoft.com/User.ReadBasic.All',
   'offline_access'
 ]
@@ -25,7 +25,7 @@ const GUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
 export class PlannerError extends Error {
   constructor(
-    public code: 'needs-setup' | 'unauthenticated' | 'offline' | 'error' | 'invalid' | 'throttled',
+    public code: 'needs-setup' | 'unauthenticated' | 'offline' | 'error' | 'invalid' | 'throttled' | 'conflict',
     message: string,
     public retryAfterMs?: number,
     public httpStatus?: number

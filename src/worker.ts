@@ -1,19 +1,35 @@
-// Worker do Planner (somente leitura: v0.1.1 + dashboard em tela cheia v0.2.0).
-// Orca o inicia no primeiro plugin.request do painel ou do editor customizado.
+// Worker do Planner (v0.3.0: leitura, edição com If-Match ETag, perfis/fotos em memória e dashboard).
 //
-// Lê do Microsoft Graph os planos visíveis, buckets ordenados (incluindo vazios), cards
-// atribuídos a você e cards dos planos visíveis, categorias dos planos e nomes básicos dos
-// responsáveis via User.ReadBasic.All (em cache apenas em memória do worker, com fallback
-// gracioso em 403). Guarda o retrato em orca.storage sem persistir nomes de colegas.
-//
-// Nada aqui escreve no Planner. O conteúdo dos cards é de terceiros: a UI só exibe texto puro.
+// Lê do Microsoft Graph os planos visíveis, buckets ordenados (incluindo vazios), cards atribuídos
+// a você e cards dos planos visíveis, categorias dos planos e nomes/fotos 48x48 via User.ReadBasic.All
+// (exclusivamente em memória do worker, com fallback gracioso em 403/404).
+// Aplica edições via PATCH com ETag (If-Match) em /planner/tasks/{id}, /planner/tasks/{id}/details
+// e /planner/buckets/{id}, tratando 409/412 de forma explícita.
+// O conteúdo dos cards é de terceiros: a UI só exibe texto puro e envia edições explícitas do usuário.
+import { randomUUID } from 'node:crypto'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { createAuth, PlannerError, type Auth } from './auth'
 import { createGraph, type Graph } from './graph'
-import type { AssigneeInfo, ChecklistItem, PlanBucket, PlanInfo, Snapshot, TaskDetails, TaskInfo } from './protocol'
+import type {
+  AssigneeInfo,
+  BoardPrefs,
+  BucketPatch,
+  BucketUpdateResult,
+  ChecklistItem,
+  PlanBucket,
+  PlanInfo,
+  Snapshot,
+  TaskDetails,
+  TaskDetailsPatch,
+  TaskDetailsUpdateResult,
+  TaskInfo,
+  TaskPatch,
+  TaskUpdateResult
+} from './protocol'
 
 const SNAPSHOT_KEY = 'snapshot'
 const HIDDEN_KEY = 'hiddenPlans'
+const BOARD_PREFS_KEY = 'boardPrefs'
 const RETRY_MS = 60_000
 const BLOCKED_RETRY_MS = 15 * 60_000
 const MAX_DETAILS_CACHE = 100
@@ -21,9 +37,11 @@ const MAX_USER_CACHE = 500
 const MAX_USER_LOOKUPS_PER_LOAD = 50
 const CATEGORY_KEY = /^category(\d+)$/
 
+export type WorkerGraph = Pick<Graph, 'get' | 'list' | 'patch'> & Partial<Pick<Graph, 'getPhoto'>>
+
 export interface WorkerDeps {
   auth?: Pick<Auth, 'getAccessToken' | 'start' | 'status' | 'info' | 'disconnect' | 'onConnected' | 'close'>
-  graph?: Graph
+  graph?: WorkerGraph
   fetchImpl?: typeof fetch
   now?: () => number
 }
@@ -82,12 +100,146 @@ export function shortUserFallback(userId: string): string {
   return `Usuário ${short}`
 }
 
-/** Remove nomes de colegas antes de persistir o snapshot em `storage:own` (privacidade / ADR-004). */
+/** Remove nomes e fotos de usuários antes de persistir o snapshot em `storage:own` (privacidade / ADR-004). */
 export function stripProfilesForStorage(s: Snapshot): Snapshot {
-  const { meDisplayName: _omitMe, ...rest } = s
+  const { meDisplayName: _omitMe, mePhotoDataUrl: _omitPhoto, ...rest } = s
   return {
     ...rest,
     tasks: s.tasks.map(({ assignees: _omitAssignees, ...task }) => task)
+  }
+}
+
+const VALID_VIEW_MODES = new Set(['board', 'list'])
+const VALID_GROUP_BY = new Set(['bucket', 'assignee', 'status'])
+const VALID_SORT_COLUMNS = new Set(['title', 'plan', 'bucket', 'assignee', 'status', 'priority', 'due', 'checklist'])
+const VALID_SORT_DIRS = new Set(['asc', 'desc'])
+
+export function sanitizeBoardPrefs(raw: unknown): BoardPrefs {
+  if (!raw || typeof raw !== 'object') return {}
+  const obj = raw as Record<string, unknown>
+  const out: BoardPrefs = {}
+  if (typeof obj.viewMode === 'string' && VALID_VIEW_MODES.has(obj.viewMode)) {
+    out.viewMode = obj.viewMode as BoardPrefs['viewMode']
+  }
+  if (typeof obj.groupBy === 'string' && VALID_GROUP_BY.has(obj.groupBy)) {
+    out.groupBy = obj.groupBy as BoardPrefs['groupBy']
+  }
+  if (typeof obj.sortColumn === 'string' && VALID_SORT_COLUMNS.has(obj.sortColumn)) {
+    out.sortColumn = obj.sortColumn as BoardPrefs['sortColumn']
+  }
+  if (typeof obj.sortDirection === 'string' && VALID_SORT_DIRS.has(obj.sortDirection)) {
+    out.sortDirection = obj.sortDirection as BoardPrefs['sortDirection']
+  }
+  if (obj.filters && typeof obj.filters === 'object') {
+    const f = obj.filters as Record<string, unknown>
+    const cleanFilters: NonNullable<BoardPrefs['filters']> = {}
+    for (const key of ['planId', 'assignee', 'status', 'priority', 'bucket', 'due', 'category'] as const) {
+      if (typeof f[key] === 'string' && f[key].length <= 200) {
+        cleanFilters[key] = f[key]
+      }
+    }
+    if (Object.keys(cleanFilters).length > 0) out.filters = cleanFilters
+  }
+  if (Array.isArray(obj.assigneeColumnOrder)) {
+    const order = obj.assigneeColumnOrder
+      .filter((v): v is string => typeof v === 'string' && v.trim().length > 0 && v.length <= 200)
+      .slice(0, 200)
+    if (order.length > 0) out.assigneeColumnOrder = [...new Set(order)]
+  }
+  return out
+}
+
+function mapBucket(b: any, fallbackPlanId: string): PlanBucket {
+  const etag = typeof b?.['@odata.etag'] === 'string' && b['@odata.etag'].trim() ? b['@odata.etag'] : typeof b?.etag === 'string' && b.etag.trim() ? b.etag : undefined
+  return {
+    id: String(b.id),
+    planId: String(b.planId || fallbackPlanId),
+    name: String(b.name ?? ''),
+    orderHint: typeof b.orderHint === 'string' ? b.orderHint : '',
+    ...(etag ? { etag } : {})
+  }
+}
+
+function sortBucketsForPlan(buckets: PlanBucket[]): PlanBucket[] {
+  return [...buckets].sort(
+    (a, b) => compareOrderHint(a.orderHint, b.orderHint) || a.name.localeCompare(b.name, 'pt-BR') || a.id.localeCompare(b.id)
+  )
+}
+
+function sortAllBuckets(buckets: PlanBucket[], plans: PlanInfo[]): PlanBucket[] {
+  const byPlan = new Map<string, PlanBucket[]>()
+  for (const b of buckets) {
+    const list = byPlan.get(b.planId) ?? []
+    list.push(b)
+    byPlan.set(b.planId, list)
+  }
+  const ordered: PlanBucket[] = []
+  const seen = new Set<string>()
+  for (const p of plans) {
+    const list = byPlan.get(p.id)
+    if (list) {
+      ordered.push(...sortBucketsForPlan(list))
+      seen.add(p.id)
+    }
+  }
+  for (const [planId, list] of byPlan.entries()) {
+    if (!seen.has(planId)) ordered.push(...sortBucketsForPlan(list))
+  }
+  return ordered
+}
+
+function mapTask(
+  t: any,
+  bucketName: Map<string, string>,
+  assignedToMe: boolean,
+  opts: {
+    fallbackBucketName?: string
+    meId?: string | null
+    meDisplayName?: string | null
+    users?: Record<string, string>
+    photos?: Record<string, string | null>
+  } = {}
+): TaskInfo {
+  const id = String(t.id)
+  const assigneeIds = extractAssigneeIds(t.assignments)
+  const rawAssignees = assigneeIds.length
+  const bucketId = typeof t.bucketId === 'string' && t.bucketId ? t.bucketId : undefined
+  const etag = typeof t['@odata.etag'] === 'string' && t['@odata.etag'].trim() ? t['@odata.etag'] : undefined
+  const appliedCategories = extractAppliedCategories(t.appliedCategories)
+  const orderHint = typeof t.orderHint === 'string' && t.orderHint ? t.orderHint : undefined
+  const assignees: AssigneeInfo[] = assigneeIds.map((uid) => {
+    const isMe = Boolean(opts.meId && uid === opts.meId)
+    const resolved = opts.users?.[uid]?.trim()
+    const displayName = isMe ? opts.meDisplayName || resolved || 'Você' : resolved || shortUserFallback(uid)
+    const photo = opts.photos?.[uid] ?? undefined
+    return {
+      id: uid,
+      displayName,
+      ...(isMe ? { isMe: true } : {}),
+      ...(photo ? { photoDataUrl: photo } : {})
+    }
+  })
+
+  return {
+    id,
+    title: String(t.title ?? '(sem título)'),
+    planId: String(t.planId ?? ''),
+    ...(bucketId ? { bucketId } : {}),
+    bucketName: (bucketId ? bucketName.get(bucketId) : undefined) ?? opts.fallbackBucketName ?? '',
+    percentComplete: Number(t.percentComplete ?? 0),
+    priority: Number(t.priority ?? 5),
+    startDateTime: t.startDateTime ?? null,
+    dueDateTime: t.dueDateTime ?? null,
+    createdDateTime: t.createdDateTime ?? null,
+    ...(etag ? { etag } : {}),
+    hasDescription: Boolean(t.hasDescription),
+    checklistItemCount: Number(t.checklistItemCount ?? 0),
+    activeChecklistItemCount: Number(t.activeChecklistItemCount ?? 0),
+    assignedToMe,
+    assigneeCount: assignedToMe ? Math.max(rawAssignees, 1) : rawAssignees,
+    ...(assigneeIds.length > 0 ? { assigneeIds, assignees } : {}),
+    ...(appliedCategories.length > 0 ? { appliedCategories } : {}),
+    ...(orderHint ? { orderHint } : {})
   }
 }
 
@@ -99,26 +251,21 @@ export function buildSnapshot(input: {
   buckets: Record<string, any[]>
   planDetails?: Record<string, any>
   users?: Record<string, string>
-  me?: { id: string; displayName: string } | null
+  photos?: Record<string, string | null>
+  me?: { id: string; displayName: string; photoDataUrl?: string | null } | null
   hidden: string[]
   tenantId: string | null
   now: number
 }): Snapshot {
   const bucketName = new Map<string, string>()
-  const bucketsByPlan = new Map<string, PlanBucket[]>()
+  const rawBuckets: PlanBucket[] = []
   for (const [planId, list] of Object.entries(input.buckets)) {
-    const normalized: PlanBucket[] = []
     for (const b of list) {
-      const id = String(b.id ?? '')
-      if (!id) continue
-      const bPlanId = String(b.planId ?? planId)
-      const name = String(b.name ?? '')
-      const orderHint = typeof b.orderHint === 'string' ? b.orderHint : ''
-      bucketName.set(id, name)
-      normalized.push({ id, planId: bPlanId, name, orderHint })
+      if (!b?.id) continue
+      const mapped = mapBucket(b, planId)
+      bucketName.set(mapped.id, mapped.name)
+      rawBuckets.push(mapped)
     }
-    normalized.sort((a, b) => compareOrderHint(a.orderHint, b.orderHint) || a.name.localeCompare(b.name, 'pt-BR') || a.id.localeCompare(b.id))
-    bucketsByPlan.set(planId, normalized)
   }
 
   const mineIds = new Set(input.tasks.map((t) => String(t.id)))
@@ -144,41 +291,16 @@ export function buildSnapshot(input: {
     }
   }
   const meDisplayName = input.me?.displayName?.trim() || (meId && input.users?.[meId]?.trim()) || null
+  const mePhotoDataUrl = input.me?.photoDataUrl ?? (meId ? input.photos?.[meId] ?? null : null)
 
-  const tasks: TaskInfo[] = [...merged.values()].map((t) => {
-    const id = String(t.id)
-    const assignedToMe = mineIds.has(id)
-    const assigneeIds = extractAssigneeIds(t.assignments)
-    const rawAssignees = assigneeIds.length
-    const assignees: AssigneeInfo[] = assigneeIds.map((uid) => {
-      const isMe = Boolean(meId && uid === meId)
-      const resolved = input.users?.[uid]?.trim()
-      const displayName = isMe ? meDisplayName || resolved || 'Você' : resolved || shortUserFallback(uid)
-      return { id: uid, displayName, ...(isMe ? { isMe: true } : {}) }
+  const tasks: TaskInfo[] = [...merged.values()].map((t) =>
+    mapTask(t, bucketName, mineIds.has(String(t.id)), {
+      meId,
+      meDisplayName,
+      users: input.users,
+      photos: input.photos
     })
-    const bucketId = typeof t.bucketId === 'string' && t.bucketId ? t.bucketId : undefined
-    const appliedCategories = extractAppliedCategories(t.appliedCategories)
-    const orderHint = typeof t.orderHint === 'string' && t.orderHint ? t.orderHint : undefined
-    return {
-      id,
-      title: String(t.title ?? '(sem título)'),
-      planId: String(t.planId ?? ''),
-      ...(bucketId ? { bucketId } : {}),
-      bucketName: (bucketId ? bucketName.get(bucketId) : undefined) ?? '',
-      percentComplete: Number(t.percentComplete ?? 0),
-      priority: Number(t.priority ?? 5),
-      dueDateTime: t.dueDateTime ?? null,
-      createdDateTime: t.createdDateTime ?? null,
-      hasDescription: Boolean(t.hasDescription),
-      checklistItemCount: Number(t.checklistItemCount ?? 0),
-      activeChecklistItemCount: Number(t.activeChecklistItemCount ?? 0),
-      assignedToMe,
-      assigneeCount: assignedToMe ? Math.max(rawAssignees, 1) : rawAssignees,
-      ...(assigneeIds.length > 0 ? { assigneeIds, assignees } : {}),
-      ...(appliedCategories.length > 0 ? { appliedCategories } : {}),
-      ...(orderHint ? { orderHint } : {})
-    }
-  })
+  )
 
   const mine = new Map<string, number>()
   const total = new Map<string, number>()
@@ -214,21 +336,10 @@ export function buildSnapshot(input: {
       })
     }
   }
-  const plans = [...known.values()].sort((a, b) => b.mine - a.mine || (b.total ?? 0) - (a.total ?? 0) || a.title.localeCompare(b.title, 'pt-BR'))
-
-  // Ordena a lista global de buckets seguindo a ordem dos planos e depois o orderHint de cada plano.
-  const buckets: PlanBucket[] = []
-  const seenBucketPlans = new Set<string>()
-  for (const p of plans) {
-    const list = bucketsByPlan.get(p.id)
-    if (list) {
-      buckets.push(...list)
-      seenBucketPlans.add(p.id)
-    }
-  }
-  for (const [planId, list] of bucketsByPlan.entries()) {
-    if (!seenBucketPlans.has(planId)) buckets.push(...list)
-  }
+  const plans = [...known.values()].sort(
+    (a, b) => b.mine - a.mine || (b.total ?? 0) - (a.total ?? 0) || a.title.localeCompare(b.title, 'pt-BR')
+  )
+  const buckets = sortAllBuckets(rawBuckets, plans)
 
   return {
     status: 'ready',
@@ -236,13 +347,14 @@ export function buildSnapshot(input: {
     tenantId: input.tenantId,
     ...(meId ? { meId } : {}),
     ...(meDisplayName ? { meDisplayName } : {}),
+    ...(mePhotoDataUrl ? { mePhotoDataUrl } : {}),
     plans,
     buckets,
     tasks
   }
 }
 
-/** Converte /planner/tasks/{id}/details em modelo de leitura, ordenando o checklist por orderHint. */
+/** Converte /planner/tasks/{id}/details em modelo do painel, preservando orderHint e ETag. */
 export function parseTaskDetails(taskId: string, raw: any, now: number): TaskDetails {
   const description = typeof raw?.description === 'string' ? raw.description.trim() : ''
   const entries = raw?.checklist && typeof raw.checklist === 'object' ? Object.entries(raw.checklist) : []
@@ -255,7 +367,166 @@ export function parseTaskDetails(taskId: string, raw: any, now: number): TaskDet
       orderHint: typeof item.orderHint === 'string' ? item.orderHint : ''
     }))
     .sort((a, b) => compareOrderHint(a.orderHint, b.orderHint) || a.id.localeCompare(b.id))
-  return { taskId, description, checklist, fetchedAt: now }
+  const etag = typeof raw?.['@odata.etag'] === 'string' && raw['@odata.etag'].trim() ? raw['@odata.etag'] : undefined
+  return { taskId, description, checklist, fetchedAt: now, ...(etag ? { etag } : {}) }
+}
+
+/** Valida e monta o payload de PATCH /planner/tasks/{id}. Puro, para testar. */
+export function buildTaskPatchBody(patch: TaskPatch): Record<string, unknown> {
+  const body: Record<string, unknown> = {}
+  if (patch.title !== undefined) {
+    const title = String(patch.title).trim()
+    if (!title) throw new PlannerError('invalid', 'O título do card não pode ficar em branco.')
+    body.title = title
+  }
+  if (patch.percentComplete !== undefined) {
+    if (patch.percentComplete !== 0 && patch.percentComplete !== 50 && patch.percentComplete !== 100) {
+      throw new PlannerError('invalid', 'Status inválido. Use 0, 50 ou 100.')
+    }
+    body.percentComplete = patch.percentComplete
+  }
+  if (patch.priority !== undefined) {
+    if (typeof patch.priority !== 'number' || !Number.isFinite(patch.priority) || patch.priority < 0 || patch.priority > 10) {
+      throw new PlannerError('invalid', 'Prioridade inválida.')
+    }
+    body.priority = patch.priority
+  }
+  if (patch.bucketId !== undefined) {
+    const bucketId = String(patch.bucketId).trim()
+    if (!bucketId) throw new PlannerError('invalid', 'Bucket inválido.')
+    body.bucketId = bucketId
+  }
+  if (patch.startDateTime !== undefined) {
+    if (patch.startDateTime === null) {
+      body.startDateTime = null
+    } else {
+      const start = String(patch.startDateTime).trim()
+      if (!start || Number.isNaN(Date.parse(start))) {
+        throw new PlannerError('invalid', 'Data de início inválida.')
+      }
+      body.startDateTime = start
+    }
+  }
+  if (patch.dueDateTime !== undefined) {
+    if (patch.dueDateTime === null) {
+      body.dueDateTime = null
+    } else {
+      const due = String(patch.dueDateTime).trim()
+      if (!due || Number.isNaN(Date.parse(due))) {
+        throw new PlannerError('invalid', 'Data de vencimento inválida.')
+      }
+      body.dueDateTime = due
+    }
+  }
+  if (patch.orderHint !== undefined) {
+    if (typeof patch.orderHint !== 'string' || patch.orderHint.length === 0) {
+      throw new PlannerError('invalid', 'OrderHint inválido.')
+    }
+    body.orderHint = patch.orderHint
+  }
+  if (patch.assignments !== undefined) {
+    if (!patch.assignments || typeof patch.assignments !== 'object' || Array.isArray(patch.assignments)) {
+      throw new PlannerError('invalid', 'Atribuições inválidas.')
+    }
+    const assignments: Record<string, unknown> = {}
+    for (const [uid, val] of Object.entries(patch.assignments)) {
+      const cleanId = uid.trim()
+      if (!cleanId || cleanId.startsWith('@odata.')) {
+        throw new PlannerError('invalid', 'ID de responsável inválido.')
+      }
+      if (val === null) {
+        assignments[cleanId] = null
+      } else if (
+        typeof val === 'object' &&
+        val['@odata.type'] === '#microsoft.graph.plannerAssignment' &&
+        typeof val.orderHint === 'string' &&
+        val.orderHint.length > 0
+      ) {
+        assignments[cleanId] = { '@odata.type': '#microsoft.graph.plannerAssignment', orderHint: val.orderHint }
+      } else {
+        throw new PlannerError('invalid', 'Formato de atribuição inválido.')
+      }
+    }
+    if (Object.keys(assignments).length === 0) {
+      throw new PlannerError('invalid', 'Nenhuma alteração de responsável informada.')
+    }
+    body.assignments = assignments
+  }
+  if (Object.keys(body).length === 0) {
+    throw new PlannerError('invalid', 'Nenhuma alteração informada para o card.')
+  }
+  return body
+}
+
+/** Valida e monta o payload de PATCH /planner/buckets/{id}. Puro, para testar. */
+export function buildBucketPatchBody(patch: BucketPatch): Record<string, unknown> {
+  const body: Record<string, unknown> = {}
+  if (patch.name !== undefined) {
+    const name = String(patch.name).trim()
+    if (!name) throw new PlannerError('invalid', 'O nome do bucket não pode ficar em branco.')
+    body.name = name
+  }
+  if (patch.orderHint !== undefined) {
+    if (typeof patch.orderHint !== 'string' || patch.orderHint.length === 0) {
+      throw new PlannerError('invalid', 'OrderHint do bucket inválido.')
+    }
+    body.orderHint = patch.orderHint
+  }
+  if (Object.keys(body).length === 0) {
+    throw new PlannerError('invalid', 'Nenhuma alteração informada para o bucket.')
+  }
+  return body
+}
+
+/** Valida e monta o payload de PATCH /planner/tasks/{id}/details. Puro, para testar. */
+export function buildDetailsPatchBody(
+  patch: TaskDetailsPatch,
+  currentChecklist: ChecklistItem[] = [],
+  nextId: () => string = randomUUID
+): Record<string, unknown> {
+  const body: Record<string, unknown> = {}
+  if (patch.description !== undefined) {
+    body.description = String(patch.description)
+  }
+  const checklist: Record<string, unknown> = {}
+  for (const item of patch.checklistItems ?? []) {
+    const id = String(item.id ?? '').trim()
+    if (!id) throw new PlannerError('invalid', 'Item do checklist inválido.')
+    if (item.delete) {
+      checklist[id] = null
+      continue
+    }
+    const entry: Record<string, unknown> = { '@odata.type': '#microsoft.graph.plannerChecklistItem' }
+    let changed = false
+    if (item.title !== undefined) {
+      const title = String(item.title).trim()
+      if (!title) throw new PlannerError('invalid', 'O título do item não pode ficar em branco.')
+      entry.title = title
+      changed = true
+    }
+    if (item.isChecked !== undefined) {
+      entry.isChecked = Boolean(item.isChecked)
+      changed = true
+    }
+    if (!changed) throw new PlannerError('invalid', 'Nenhuma alteração informada para o item.')
+    checklist[id] = entry
+  }
+  if (patch.addChecklistItem) {
+    const title = String(patch.addChecklistItem.title ?? '').trim()
+    if (!title) throw new PlannerError('invalid', 'Informe o texto do novo item do checklist.')
+    const lastHint = currentChecklist.reduce((max, item) => (item.orderHint > max ? item.orderHint : max), '')
+    checklist[nextId()] = {
+      '@odata.type': '#microsoft.graph.plannerChecklistItem',
+      title,
+      isChecked: Boolean(patch.addChecklistItem.isChecked),
+      orderHint: lastHint ? `${lastHint} !` : ' !'
+    }
+  }
+  if (Object.keys(checklist).length > 0) body.checklist = checklist
+  if (Object.keys(body).length === 0) {
+    throw new PlannerError('invalid', 'Nenhuma alteração informada para os detalhes do card.')
+  }
+  return body
 }
 
 export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): void {
@@ -269,7 +540,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
       protection: async () => ((await (orca.host as any).call('secrets.protection')) as any)?.status ?? 'unavailable',
       fetchImpl: deps.fetchImpl
     })
-  const graph = deps.graph ?? createGraph({ auth, fetchImpl: deps.fetchImpl })
+  const graph: WorkerGraph = deps.graph ?? createGraph({ auth, fetchImpl: deps.fetchImpl })
 
   let snapshot: Snapshot | null = null
   let loading: Promise<Snapshot> | null = null
@@ -277,12 +548,14 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
   const detailsCache = new Map<string, TaskDetails>()
   const planDetailsCache = new Map<string, any>()
   const userCache = new Map<string, string>()
+  const photoCache = new Map<string, string | null>()
   const missingUsers = new Set<string>()
-  let meCache: { id: string; displayName: string } | null | undefined = undefined
+  let meCache: { id: string; displayName: string; photoDataUrl?: string | null } | null | undefined = undefined
   let usersPermissionDenied = false
 
   const clearProfileCaches = () => {
     userCache.clear()
+    photoCache.clear()
     missingUsers.clear()
     planDetailsCache.clear()
     meCache = undefined
@@ -298,6 +571,27 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
     userCache.set(id, displayName)
   }
 
+  const cachePhoto = (id: string, photoDataUrl: string | null) => {
+    if (photoCache.has(id)) photoCache.delete(id)
+    else if (photoCache.size >= MAX_USER_CACHE) {
+      const oldest = photoCache.keys().next().value
+      if (oldest !== undefined) photoCache.delete(oldest)
+    }
+    photoCache.set(id, photoDataUrl)
+  }
+
+  const usersRecord = (): Record<string, string> => {
+    const out: Record<string, string> = {}
+    for (const [k, v] of userCache.entries()) out[k] = v
+    return out
+  }
+
+  const photosRecord = (): Record<string, string | null> => {
+    const out: Record<string, string | null> = {}
+    for (const [k, v] of photoCache.entries()) out[k] = v
+    return out
+  }
+
   const hidden = async (): Promise<string[]> => {
     const v = await orca.storage.get(HIDDEN_KEY)
     return Array.isArray(v) ? v.map(String) : []
@@ -309,7 +603,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
 
   const publish = async (next: Snapshot) => {
     snapshot = next
-    // Guarda só retratos bons, sem nomes de colegas em disco (privacidade / ADR-004).
+    // Guarda só retratos bons, sem nomes nem fotos de usuários em disco (privacidade / ADR-004).
     if (next.status === 'ready') await orca.storage.set(SNAPSHOT_KEY, stripProfilesForStorage(next) as any)
     try {
       orca.panels.post('planner.changed', { fetchedAt: next.fetchedAt, status: next.status })
@@ -320,19 +614,31 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
 
   const schedule = async (s: Snapshot, retryAfterMs?: number) => {
     if (timer) clearTimeout(timer)
-    const ms = s.status === 'ready' ? await refreshMs() : s.status === 'needs-setup' || s.status === 'unauthenticated' ? BLOCKED_RETRY_MS : retryAfterMs ?? RETRY_MS
-    timer = setTimeout(() => void load(), ms)
+    const ms =
+      s.status === 'ready'
+        ? await refreshMs()
+        : s.status === 'needs-setup' || s.status === 'unauthenticated'
+          ? BLOCKED_RETRY_MS
+          : retryAfterMs ?? RETRY_MS
+    timer = setTimeout(() => void load(false), ms)
     ;(timer as any).unref?.()
   }
 
-  const resolveProfiles = async (allTasks: any[]): Promise<{ me: { id: string; displayName: string } | null; users: Record<string, string> }> => {
+  const resolveProfiles = async (
+    allTasks: any[]
+  ): Promise<{ me: { id: string; displayName: string; photoDataUrl?: string | null } | null; users: Record<string, string>; photos: Record<string, string | null> }> => {
     if (!usersPermissionDenied && meCache === undefined) {
       try {
         const rawMe = await graph.get('/me?$select=id,displayName')
         if (rawMe?.id) {
           const id = String(rawMe.id)
           const displayName = typeof rawMe.displayName === 'string' && rawMe.displayName.trim() ? rawMe.displayName.trim() : 'Você'
-          meCache = { id, displayName }
+          let photoDataUrl: string | null = null
+          if (graph.getPhoto) {
+            photoDataUrl = await graph.getPhoto('/me/photos/48x48/$value')
+            cachePhoto(id, photoDataUrl)
+          }
+          meCache = { id, displayName, photoDataUrl }
           cacheUser(id, displayName)
         } else {
           meCache = null
@@ -387,9 +693,24 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
       }
     }
 
-    const users: Record<string, string> = {}
-    for (const [k, v] of userCache.entries()) users[k] = v
-    return { me: meCache ?? null, users }
+    // Fotos 48x48 dos colegas com nome resolvido (cache em memória; 404/403 retorna null sem erro).
+    if (!usersPermissionDenied && graph.getPhoto) {
+      const photoIds = new Set<string>()
+      for (const t of allTasks) {
+        for (const uid of extractAssigneeIds(t?.assignments)) {
+          if (!photoCache.has(uid) && !missingUsers.has(uid)) photoIds.add(uid)
+        }
+      }
+      let photoLookups = 0
+      for (const uid of photoIds) {
+        if (photoLookups >= MAX_USER_LOOKUPS_PER_LOAD) break
+        photoLookups++
+        const photo = await graph.getPhoto(`/users/${encodeURIComponent(uid)}/photos/48x48/$value`)
+        cachePhoto(uid, photo)
+      }
+    }
+
+    return { me: meCache ?? null, users: usersRecord(), photos: photosRecord() }
   }
 
   const fetchAll = async (forceRefresh = false): Promise<Snapshot> => {
@@ -403,6 +724,17 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
     }
     const tenantId = ((await orca.settings.get('tenantId')) as string) || null
     const hiddenIds = await hidden()
+    const cached =
+      snapshot?.status === 'ready'
+        ? snapshot
+        : ((await orca.storage.get(SNAPSHOT_KEY)) as any as Snapshot | null)
+    const prevBucketsByPlan = new Map<string, PlanBucket[]>()
+    for (const b of cached?.buckets ?? []) {
+      const list = prevBucketsByPlan.get(b.planId) ?? []
+      list.push(b)
+      prevBucketsByPlan.set(b.planId, list)
+    }
+
     const [plans, tasks] = await Promise.all([graph.list('/me/planner/plans'), graph.list('/me/planner/tasks')])
     const visiblePlanIds = [...new Set(plans.map((p: any) => String(p.id ?? '')).filter((id: string) => id && !hiddenIds.includes(id)))]
     const planTasks: Record<string, any[]> = {}
@@ -413,13 +745,6 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
       } catch (e: any) {
         log(`tasks ${id}: ${e.message}`)
       }
-    }
-    const prevSnap = snapshot ?? (((await orca.storage.get(SNAPSHOT_KEY)) as any) as Snapshot | null)
-    const prevBucketsByPlan = new Map<string, PlanBucket[]>()
-    for (const b of prevSnap?.buckets ?? []) {
-      const list = prevBucketsByPlan.get(b.planId) ?? []
-      list.push(b)
-      prevBucketsByPlan.set(b.planId, list)
     }
     const bucketPlanIds = [
       ...new Set([...visiblePlanIds, ...tasks.map((t: any) => String(t.planId ?? ''))])
@@ -450,9 +775,9 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
 
     const allRawTasks: any[] = [...tasks]
     for (const list of Object.values(planTasks)) allRawTasks.push(...list)
-    const { me, users } = await resolveProfiles(allRawTasks)
+    const { me, users, photos } = await resolveProfiles(allRawTasks)
 
-    const next = buildSnapshot({ plans, tasks, planTasks, buckets, planDetails, users, me, hidden: hiddenIds, tenantId, now: now() })
+    const next = buildSnapshot({ plans, tasks, planTasks, buckets, planDetails, users, photos, me, hidden: hiddenIds, tenantId, now: now() })
     detailsCache.clear()
     return next
   }
@@ -508,6 +833,93 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
     }
   }
 
+  const cacheDetails = (id: string, details: TaskDetails) => {
+    if (detailsCache.has(id)) detailsCache.delete(id)
+    else if (detailsCache.size >= MAX_DETAILS_CACHE) {
+      const oldest = detailsCache.keys().next().value
+      if (oldest !== undefined) detailsCache.delete(oldest)
+    }
+    detailsCache.set(id, details)
+    return details
+  }
+
+  const ensureSnapshot = async (): Promise<Snapshot | null> => {
+    if (snapshot) return snapshot
+    const cached = (await orca.storage.get(SNAPSHOT_KEY)) as any as Snapshot | null
+    if (cached?.status === 'ready') {
+      snapshot = cached
+      return cached
+    }
+    return null
+  }
+
+  const applyFreshTask = async (rawTask: any): Promise<TaskInfo> => {
+    const snap = await ensureSnapshot()
+    const bucketName = new Map<string, string>()
+    for (const b of snap?.buckets ?? []) bucketName.set(b.id, b.name)
+    const id = String(rawTask.id)
+    const prev = snap?.tasks.find((t) => t.id === id)
+    const rawBucketId = rawTask.bucketId ? String(rawTask.bucketId) : undefined
+    const fallbackBucket = rawBucketId && rawBucketId === prev?.bucketId ? prev.bucketName : ''
+    const meId = meCache?.id ?? snap?.meId ?? null
+    const meDisplayName = meCache?.displayName ?? snap?.meDisplayName ?? null
+    const rawAssigneeIds = extractAssigneeIds(rawTask.assignments)
+    const assignedToMe = meId && rawTask.assignments !== undefined ? rawAssigneeIds.includes(meId) : prev?.assignedToMe ?? false
+    const fresh = mapTask(rawTask, bucketName, assignedToMe, {
+      fallbackBucketName: fallbackBucket,
+      meId,
+      meDisplayName,
+      users: usersRecord(),
+      photos: photosRecord()
+    })
+    if (snap) {
+      const idx = snap.tasks.findIndex((t) => t.id === id)
+      const tasks = idx >= 0 ? snap.tasks.map((t, i) => (i === idx ? fresh : t)) : [...snap.tasks, fresh]
+      const mine = new Map<string, number>()
+      const total = new Map<string, number>()
+      for (const t of tasks) {
+        total.set(t.planId, (total.get(t.planId) ?? 0) + 1)
+        if (t.assignedToMe) mine.set(t.planId, (mine.get(t.planId) ?? 0) + 1)
+      }
+      const plans = snap.plans.map((p) => ({ ...p, mine: mine.get(p.id) ?? 0, total: total.get(p.id) ?? 0 }))
+      await publish({ ...snap, plans, tasks })
+    }
+    return fresh
+  }
+
+  const applyFreshBucket = async (rawBucket: any, fallbackPlanId = ''): Promise<PlanBucket> => {
+    const snap = await ensureSnapshot()
+    const id = String(rawBucket.id)
+    const prev = snap?.buckets?.find((b) => b.id === id)
+    const fresh = mapBucket(rawBucket, prev?.planId ?? fallbackPlanId)
+    if (snap) {
+      const others = (snap.buckets ?? []).filter((b) => b.id !== id)
+      const buckets = sortAllBuckets([...others, fresh], snap.plans)
+      const tasks = snap.tasks.map((t) => (t.bucketId === id ? { ...t, bucketName: fresh.name } : t))
+      await publish({ ...snap, buckets, tasks })
+    }
+    return fresh
+  }
+
+  const syncTaskDetailsMeta = async (id: string, details: TaskDetails) => {
+    const snap = await ensureSnapshot()
+    if (!snap) return
+    const idx = snap.tasks.findIndex((t) => t.id === id)
+    if (idx < 0) return
+    const checklistItemCount = details.checklist.length
+    const activeChecklistItemCount = details.checklist.filter((c) => !c.isChecked).length
+    const hasDescription = details.description.length > 0
+    const tasks = snap.tasks.map((t, i) =>
+      i === idx ? { ...t, hasDescription, checklistItemCount, activeChecklistItemCount } : t
+    )
+    await publish({ ...snap, tasks })
+  }
+
+  const fetchDetails = async (id: string): Promise<TaskDetails> => {
+    const raw = await graph.get(`/planner/tasks/${encodeURIComponent(id)}/details`)
+    return cacheDetails(id, parseTaskDetails(id, raw, now()))
+  }
+
   orca.panels.handle('planner.get', wrap(async (input: any) => current(input?.refresh === true)))
   orca.panels.handle(
     'plans.set',
@@ -527,6 +939,25 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
     })
   )
   orca.panels.handle(
+    'plan.buckets',
+    wrap(async (input: { planId: string }): Promise<PlanBucket[]> => {
+      const planId = String(input?.planId ?? '').trim()
+      if (!planId) throw new PlannerError('invalid', 'ID do plano inválido.')
+      const rawBuckets = await graph.list(`/planner/plans/${encodeURIComponent(planId)}/buckets`)
+      const planBuckets = sortBucketsForPlan(rawBuckets.map((b: any) => mapBucket(b, planId)))
+      const snap = await ensureSnapshot()
+      if (snap) {
+        const nextBuckets = sortAllBuckets([...(snap.buckets ?? []).filter((b) => b.planId !== planId), ...planBuckets], snap.plans)
+        const bucketName = new Map(planBuckets.map((b) => [b.id, b.name]))
+        const tasks = snap.tasks.map((t) =>
+          t.planId === planId && t.bucketId ? { ...t, bucketName: bucketName.get(t.bucketId) ?? t.bucketName } : t
+        )
+        await publish({ ...snap, buckets: nextBuckets, tasks })
+      }
+      return planBuckets
+    })
+  )
+  orca.panels.handle(
     'task.details',
     wrap(async (input: any) => {
       const id = String(input?.id ?? '').trim()
@@ -535,15 +966,116 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
         const cached = detailsCache.get(id)
         if (cached) return cached
       }
-      const raw = await graph.get(`/planner/tasks/${encodeURIComponent(id)}/details`)
-      const details = parseTaskDetails(id, raw, now())
-      if (detailsCache.has(id)) detailsCache.delete(id)
-      else if (detailsCache.size >= MAX_DETAILS_CACHE) {
-        const oldest = detailsCache.keys().next().value
-        if (oldest !== undefined) detailsCache.delete(oldest)
+      return fetchDetails(id)
+    })
+  )
+  orca.panels.handle(
+    'task.update',
+    wrap(async (input: { id: string; etag?: string; patch: TaskPatch }): Promise<TaskUpdateResult> => {
+      const id = String(input?.id ?? '').trim()
+      if (!id) throw new PlannerError('invalid', 'ID do card inválido.')
+      const body = buildTaskPatchBody(input?.patch ?? {})
+      const snap = await ensureSnapshot()
+      const currentTask = snap?.tasks.find((t) => t.id === id)
+      const etag = typeof input?.etag === 'string' && input.etag.trim() ? input.etag.trim() : currentTask?.etag
+      const taskPath = `/planner/tasks/${encodeURIComponent(id)}`
+      if (!etag) {
+        const task = await applyFreshTask(await graph.get(taskPath))
+        return {
+          task,
+          conflict: true,
+          message: 'Versão atual do card carregada do Planner. Revise e tente salvar novamente.'
+        }
       }
-      detailsCache.set(id, details)
-      return details
+      try {
+        await graph.patch(taskPath, etag, body)
+        const task = await applyFreshTask(await graph.get(taskPath))
+        return { task }
+      } catch (e: any) {
+        if (e instanceof PlannerError && e.code === 'conflict') {
+          const task = await applyFreshTask(await graph.get(taskPath))
+          return { task, conflict: true, message: e.message }
+        }
+        throw e
+      }
+    })
+  )
+  orca.panels.handle(
+    'task.details.update',
+    wrap(async (input: { id: string; patch: TaskDetailsPatch }): Promise<TaskDetailsUpdateResult> => {
+      const id = String(input?.id ?? '').trim()
+      if (!id) throw new PlannerError('invalid', 'ID do card inválido.')
+      const cached = detailsCache.get(id)
+      const body = buildDetailsPatchBody(input?.patch ?? {}, cached?.checklist ?? [])
+      if (!cached?.etag) {
+        const details = await fetchDetails(id)
+        await syncTaskDetailsMeta(id, details)
+        return {
+          details,
+          conflict: true,
+          message: 'Detalhes mais recentes carregados do Planner. Revise e tente salvar novamente.'
+        }
+      }
+      const detailsPath = `/planner/tasks/${encodeURIComponent(id)}/details`
+      try {
+        await graph.patch(detailsPath, cached.etag, body)
+        const details = await fetchDetails(id)
+        await syncTaskDetailsMeta(id, details)
+        return { details }
+      } catch (e: any) {
+        if (e instanceof PlannerError && e.code === 'conflict') {
+          const details = await fetchDetails(id)
+          await syncTaskDetailsMeta(id, details)
+          return { details, conflict: true, message: e.message }
+        }
+        throw e
+      }
+    })
+  )
+  orca.panels.handle(
+    'bucket.update',
+    wrap(async (input: { id: string; etag?: string; patch: BucketPatch }): Promise<BucketUpdateResult> => {
+      const id = String(input?.id ?? '').trim()
+      if (!id) throw new PlannerError('invalid', 'ID do bucket inválido.')
+      const body = buildBucketPatchBody(input?.patch ?? {})
+      const snap = await ensureSnapshot()
+      const currentBucket = snap?.buckets?.find((b) => b.id === id)
+      const etag = typeof input?.etag === 'string' && input.etag.trim() ? input.etag.trim() : currentBucket?.etag
+      const bucketPath = `/planner/buckets/${encodeURIComponent(id)}`
+      if (!etag) {
+        const bucket = await applyFreshBucket(await graph.get(bucketPath), currentBucket?.planId ?? '')
+        return {
+          bucket,
+          conflict: true,
+          message: 'Versão atual da coluna carregada do Planner. Tente reorganizar novamente.'
+        }
+      }
+      try {
+        await graph.patch(bucketPath, etag, body)
+        const bucket = await applyFreshBucket(await graph.get(bucketPath), currentBucket?.planId ?? '')
+        return { bucket }
+      } catch (e: any) {
+        if (e instanceof PlannerError && e.code === 'conflict') {
+          const bucket = await applyFreshBucket(await graph.get(bucketPath), currentBucket?.planId ?? '')
+          return { bucket, conflict: true, message: e.message }
+        }
+        throw e
+      }
+    })
+  )
+  orca.panels.handle(
+    'board.prefs.get',
+    wrap(async (): Promise<BoardPrefs> => {
+      const saved = await orca.storage.get(BOARD_PREFS_KEY)
+      return sanitizeBoardPrefs(saved)
+    })
+  )
+  orca.panels.handle(
+    'board.prefs.set',
+    wrap(async (input: BoardPrefs): Promise<BoardPrefs> => {
+      const clean = sanitizeBoardPrefs(input)
+      await orca.storage.set(BOARD_PREFS_KEY, clean as any)
+      return clean
     })
   )
   orca.panels.handle('auth.info', wrap(async () => auth.info()))

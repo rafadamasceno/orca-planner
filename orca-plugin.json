@@ -3,8 +3,8 @@
   "manifestVersion": 2,
   "id": "planner",
   "name": "Planner",
-  "version": "0.1.1",
-  "description": "Read your Microsoft Planner tasks in the Orca sidebar via Microsoft Graph (Phase 1: read-only). Delegated Entra sign-in with PKCE; tokens are stored encrypted in plugin secrets.",
+  "version": "0.2.0",
+  "description": "View and edit your Microsoft Planner tasks in the Orca sidebar via Microsoft Graph (Tasks.ReadWrite + If-Match ETag concurrency). Delegated Entra sign-in with PKCE; tokens are stored encrypted in plugin secrets.",
   "license": "MIT",
   "author": {
     "name": "Rafa Damasceno",
@@ -14,7 +14,7 @@
   "icon": "images/icon.png",
   "cover": {
     "path": "images/cover.png",
-    "alt": "Orca Planner sidebar plugin preview showing Microsoft Planner tasks grouped by plan with OAuth 2.0 PKCE read-only architecture."
+    "alt": "Orca Planner sidebar plugin preview showing Microsoft Planner tasks grouped by plan with delegated OAuth 2.0 PKCE architecture."
   },
   "screenshots": [
     {
@@ -31,7 +31,7 @@
     },
     {
       "path": "images/screenshot-connect-dark.png",
-      "alt": "Connect to Planner setup screen in dark theme showing local loopback redirect URI and read-only Keychain notice.",
+      "alt": "Connect to Planner setup screen in dark theme showing local loopback redirect URI and Keychain token storage notice.",
       "caption": "Delegated Entra sign-in with PKCE and local loopback",
       "theme": "dark"
     }
@@ -77,7 +77,7 @@
       {
         "key": "clientId",
         "title": "Application (client) ID",
-        "description": "Do registro de app no Entra (cliente público, permissões delegadas Tasks.Read e User.ReadBasic.All). A tela Conectar do painel preenche.",
+        "description": "Do registro de app no Entra (cliente público, permissões delegadas Tasks.ReadWrite e User.ReadBasic.All). A tela Conectar do painel preenche.",
         "type": "string",
         "maxLength": 64,
         "placeholder": "00000000-0000-0000-0000-000000000000"
