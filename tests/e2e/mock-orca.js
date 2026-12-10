@@ -61,7 +61,9 @@
         dueDateTime: '2026-12-03T00:00:00Z',
         createdDateTime: '2026-11-28T00:00:00Z',
         etag: 'W/"t1-1"',
-        orderHint: '[D',
+        orderHint: '8585A',
+        bucketOrderHint: '8585A',
+        bucketFormatEtag: 'W/"bf-t1-1"',
         hasDescription: true,
         checklistItemCount: 2,
         activeChecklistItemCount: 1,
@@ -83,7 +85,9 @@
         dueDateTime: '2026-12-18T00:00:00Z',
         createdDateTime: '2026-12-01T00:00:00Z',
         etag: 'W/"t2-1"',
-        orderHint: '[D',
+        orderHint: '8584A',
+        bucketOrderHint: '8584A',
+        bucketFormatEtag: 'W/"bf-t2-1"',
         hasDescription: false,
         checklistItemCount: 0,
         activeChecklistItemCount: 0,
@@ -103,7 +107,9 @@
         dueDateTime: '2026-12-20T00:00:00Z',
         createdDateTime: '2026-12-02T00:00:00Z',
         etag: 'W/"t3-1"',
-        orderHint: '8584047174863664185P,',
+        orderHint: '8584B',
+        bucketOrderHint: '8584B',
+        bucketFormatEtag: 'W/"bf-t3-1"',
         hasDescription: false,
         checklistItemCount: 0,
         activeChecklistItemCount: 0,
@@ -125,7 +131,9 @@
         dueDateTime: null,
         createdDateTime: '2026-11-20T00:00:00Z',
         etag: 'W/"t4-1"',
-        orderHint: '8584047174863664185P,',
+        orderHint: '8585B',
+        bucketOrderHint: '8585B',
+        bucketFormatEtag: 'W/"bf-t4-1"',
         hasDescription: false,
         checklistItemCount: 0,
         activeChecklistItemCount: 0,
@@ -146,7 +154,9 @@
         dueDateTime: '2026-12-15T00:00:00Z',
         createdDateTime: '2026-12-05T00:00:00Z',
         etag: 'W/"t5-1"',
-        orderHint: '[D',
+        orderHint: '8585A',
+        bucketOrderHint: '8585A',
+        bucketFormatEtag: 'W/"bf-t5-1"',
         hasDescription: false,
         checklistItemCount: 0,
         activeChecklistItemCount: 0,
@@ -174,7 +184,9 @@
         dueDateTime: `2026-12-${String(Math.min(28, 10 + (i % 18))).padStart(2, '0')}T00:00:00Z`,
         createdDateTime: '2026-12-01T00:00:00Z',
         etag: `W/"t${i}-1"`,
-        orderHint: `8583${String(99 - i).padStart(2, '0')}`,
+        orderHint: `${inB1 ? '8584' : '8585'}${String.fromCharCode(65 + i)}`,
+        bucketOrderHint: `${inB1 ? '8584' : '8585'}${String.fromCharCode(65 + i)}`,
+        bucketFormatEtag: `W/"bf-t${i}-1"`,
         hasDescription: false,
         checklistItemCount: 0,
         activeChecklistItemCount: 0,
@@ -338,6 +350,13 @@
         if (patch.orderHint !== undefined) {
           const siblingHints = data.snapshot.tasks.filter((t) => t.bucketId === task.bucketId).map((t) => t.orderHint || '')
           task.orderHint = normalizeMockOrderHint(patch.orderHint, siblingHints)
+        }
+        if (patch.bucketOrderHint !== undefined) {
+          const siblingHints = data.snapshot.tasks
+            .filter((t) => t.bucketId === task.bucketId)
+            .map((t) => t.bucketOrderHint || t.orderHint || '')
+          task.bucketOrderHint = normalizeMockOrderHint(patch.bucketOrderHint, siblingHints)
+          task.bucketFormatEtag = `W/"bf-${task.id}-${++data.etagSeq}"`
         }
         if (patch.assignments) {
           const idSet = new Set(task.assigneeIds ?? [])

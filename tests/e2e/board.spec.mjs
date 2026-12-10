@@ -245,7 +245,7 @@ test('7. Drag & Drop: cards entre colunas (Bucket, Status, Atribuído a), bloque
   await expect(page.locator('section.column[data-col-id="bucket:id:b2"] .card[data-task-id="t2"]')).toBeVisible()
   const bucketMove = await page.evaluate(() => window.__orcaMock.requests.find((r) => r.name === 'task.update' && r.input.id === 't2'))
   expect(bucketMove?.input?.patch?.bucketId).toBe('b2')
-  expect(typeof bucketMove?.input?.patch?.orderHint).toBe('string')
+  expect(typeof bucketMove?.input?.patch?.bucketOrderHint).toBe('string')
   expect(bucketMove?.input?.etag).toBeTruthy()
 
   // 7b. Tentar arrastar t3 (p1/b1) para bucket de outro plano (p2/b4) -> bloqueia com aviso
@@ -255,8 +255,8 @@ test('7. Drag & Drop: cards entre colunas (Bucket, Status, Atribuído a), bloque
   const crossPlanCalls = await page.evaluate(() => window.__orcaMock.requests.filter((r) => r.name === 'task.update'))
   expect(crossPlanCalls.length).toBe(0)
 
-  // 7c. Reordenar card verticalmente dentro de Backlog (p1): arrastar t6 sobre o topo de t3 ('8584047174863664185P,')
-  // Em ordem DECRESCENTE do Planner Web, mover para o topo acima de t3 gera '8584047174863664185P, !' (R > t3).
+  // 7c. Reordenar card verticalmente dentro de Backlog (p1): arrastar t6 sobre o topo de t3 ('8584B')
+  // Em ordem CRESCENTE de bucketTaskBoardFormat, mover para o topo acima de t3 gera ' 8584B!' (R < '8584B').
   await page.locator('[data-filter="plan"]').click()
   await page.locator('[data-popover="plan"] [data-value="p1"]').click()
   await page.evaluate(() => window.__orcaMock.clearRequests())
@@ -267,7 +267,8 @@ test('7. Drag & Drop: cards entre colunas (Bucket, Status, Atribuído a), bloque
     targetPosition: { x: 40, y: 4 }
   })
   const reorderCall = await page.evaluate((id) => window.__orcaMock.requests.find((r) => r.name === 'task.update' && r.input.id === id), secondId)
-  expect(reorderCall?.input?.patch?.orderHint).toBe('8584047174863664185P, !')
+  expect(reorderCall?.input?.patch?.bucketOrderHint).toBe(' 8584B!')
+  expect(reorderCall?.input?.bucketFormatEtag).toBeTruthy()
   expect(reorderCall?.input?.patch?.bucketId).toBeUndefined()
   const b1CardsAfter = await page.locator('section.column[data-col-id="bucket:id:b1"] .card').evaluateAll((els) => els.map((e) => e.dataset.taskId))
   expect(b1CardsAfter[0]).toBe(secondId)

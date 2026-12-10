@@ -693,7 +693,7 @@ test('worker lê detalhes via GET, cacheia só em memória e limpa cache em refr
   const baseFetch = fakeGraphFetch(calls)
   const fetchImpl: typeof fetch = (async (url: any, init: any) => {
     const u = String(url)
-    if (u.includes('/planner/tasks/')) {
+    if (u.includes('/planner/tasks/') && u.endsWith('/details')) {
       assert.ok(!init?.method || init.method === 'GET', 'leitura de detalhes só faz GET')
       calls.push(`${init?.method ?? 'GET'} ${u.replace('https://graph.microsoft.com/v1.0', '')}`)
       detailHits++
@@ -1358,7 +1358,7 @@ test('worker degrada graciosamente em 403 no /me e /users sem quebrar carga de t
   await worker.deactivate()
 })
 
-test('worker bucket.update, board.prefs e allowlist HTTP (somente GET e PATCH em tasks/details/buckets)', async () => {
+test('worker bucket.update, board.prefs e allowlist HTTP (somente GET e PATCH em tasks/details/bucketTaskBoardFormat/buckets)', async () => {
   const seenCalls: { method: string; path: string; ifMatch?: string }[] = []
   let serverBucket: any = { id: 'b2', planId: 'p1', name: 'A fazer', orderHint: '8584', '@odata.etag': 'W/"bk1"' }
   let force409 = false
@@ -1372,7 +1372,7 @@ test('worker bucket.update, board.prefs e allowlist HTTP (somente GET e PATCH em
     if (method !== 'GET') {
       assert.equal(method, 'PATCH', 'somente GET e PATCH são permitidos')
       assert.ok(
-        /^\/planner\/(tasks\/[^/]+(\/details)?|buckets\/[^/]+)$/.test(path),
+        /^\/planner\/(tasks\/[^/]+(\/(details|bucketTaskBoardFormat))?|buckets\/[^/]+)$/.test(path),
         `PATCH fora da allowlist: ${path}`
       )
       assert.ok(headers['if-match'], 'todo PATCH exige If-Match ETag')
@@ -1514,5 +1514,168 @@ test('worker panel.focusTask emite planner.focusTask, mantém pendente até cons
   await worker.request('panel.focusTask', { taskId: 't2' })
   await worker.request('auth.disconnect')
   assert.deepEqual(await worker.request('panel.consumeFocusTask'), { taskId: null })
+  await worker.deactivate()
+})
+
+test('worker sincroniza bucketTaskBoardFormat (cache, 429, fallback) e aplica PATCH com If-Match na reordenação/movimentação', async () => {
+  const calls: { method: string; path: string; ifMatch?: string; body?: any }[] = []
+  let serverTask1: any = {
+    id: 't1',
+    title: 'Card 1',
+    planId: 'p1',
+    bucketId: 'b1',
+    percentComplete: 0,
+    priority: 5,
+    orderHint: '8584A',
+    '@odata.etag': 'W/"t1-1"',
+    assignments: { me: {} }
+  }
+  const serverTask2: any = {
+    id: 't2',
+    title: 'Card 2',
+    planId: 'p1',
+    bucketId: 'b1',
+    percentComplete: 0,
+    priority: 5,
+    orderHint: '8584B',
+    '@odata.etag': 'W/"t2-1"',
+    assignments: {}
+  }
+  const serverTaskDone: any = {
+    id: 't-done',
+    title: 'Concluída',
+    planId: 'p1',
+    bucketId: 'b1',
+    percentComplete: 100,
+    priority: 5,
+    orderHint: '8584C',
+    '@odata.etag': 'W/"td-1"',
+    assignments: {}
+  }
+  const formats: Record<string, { orderHint: string; '@odata.etag': string }> = {
+    t1: { orderHint: '8584Z', '@odata.etag': 'W/"bf1-1"' },
+    t2: { orderHint: '', '@odata.etag': 'W/"bf2-1"' } // vazio -> fallback para task.orderHint preservando etag
+  }
+  let force429OnFormats = false
+  let force409OnFormatPatch = false
+  let formatGetHits = 0
+
+  const fetchImpl: typeof fetch = (async (url: any, init: any) => {
+    const method = String(init?.method ?? 'GET').toUpperCase()
+    const path = String(url).replace('https://graph.microsoft.com/v1.0', '')
+    const headers = (init?.headers ?? {}) as Record<string, string>
+    const body = init?.body ? JSON.parse(String(init.body)) : undefined
+    calls.push({ method, path, ifMatch: headers['if-match'], body })
+
+    if (method !== 'GET') {
+      assert.equal(method, 'PATCH')
+      assert.ok(/^\/planner\/(tasks\/[^/]+(\/(details|bucketTaskBoardFormat))?|buckets\/[^/]+)$/.test(path))
+      assert.ok(headers['if-match'])
+    }
+
+    const json = (v: any, status = 200) => new Response(JSON.stringify(v), { status, headers: { 'content-type': 'application/json' } })
+    if (method === 'GET') {
+      if (path === '/me/planner/plans') return json({ value: [PLANS[0]] })
+      if (path === '/me/planner/tasks') return json({ value: [serverTask1] })
+      if (path === '/planner/plans/p1/tasks') return json({ value: [serverTask1, serverTask2, serverTaskDone] })
+      if (path === '/planner/plans/p1/buckets') return json({ value: BUCKETS.p1 })
+      if (path === '/planner/tasks/t1') return json(serverTask1)
+      const fm = path.match(/^\/planner\/tasks\/([^/]+)\/bucketTaskBoardFormat$/)
+      if (fm) {
+        formatGetHits++
+        if (force429OnFormats) return new Response('{}', { status: 429, headers: { 'retry-after': '5' } })
+        const f = formats[fm[1]]
+        return f ? json(f) : new Response('{}', { status: 404 })
+      }
+      return new Response('{}', { status: 404 })
+    }
+
+    if (path === '/planner/tasks/t1') {
+      assert.equal(headers['if-match'], serverTask1['@odata.etag'])
+      serverTask1 = { ...serverTask1, ...body, '@odata.etag': 'W/"t1-2"' }
+      formats.t1 = { orderHint: '8585A', '@odata.etag': 'W/"bf1-postmove"' }
+      return new Response(null, { status: 204 })
+    }
+    if (path === '/planner/tasks/t1/bucketTaskBoardFormat') {
+      if (force409OnFormatPatch) {
+        force409OnFormatPatch = false
+        formats.t1 = { orderHint: '8584Y', '@odata.etag': 'W/"bf1-409"' }
+        return new Response('{}', { status: 409 })
+      }
+      assert.equal(headers['if-match'], formats.t1['@odata.etag'])
+      formats.t1 = { orderHint: body.orderHint === ' 8584B!' ? '85840' : '85850', '@odata.etag': `W/"bf1-next-${calls.length}"` }
+      return new Response(null, { status: 204 })
+    }
+    return new Response('{}', { status: 404 })
+  }) as any
+
+  const auth = stubAuth()
+  const graph = createGraph({ auth, fetchImpl })
+  const host = mockHost({ settings: { tenantId: 't' } })
+  const worker = await mountWorker({ default: (orca: any) => main.default(orca, { auth, graph, now: () => 900 }), deactivate: main.deactivate } as any, { host })
+
+  const s1: any = await worker.request('planner.get', { refresh: true })
+  // Deve buscar bucketTaskBoardFormat apenas para cards abertos (t1 e t2), pulando concluída (t-done).
+  assert.equal(formatGetHits, 2)
+  assert.equal(calls.some((c) => c.path.includes('t-done/bucketTaskBoardFormat')), false)
+  const task1 = s1.tasks.find((t: any) => t.id === 't1')
+  const task2 = s1.tasks.find((t: any) => t.id === 't2')
+  assert.equal(task1.bucketOrderHint, '8584Z')
+  assert.equal(task1.bucketFormatEtag, 'W/"bf1-1"')
+  // t2 retornou orderHint vazio no formato -> fallback para task.orderHint ('8584B') preservando bucketFormatEtag
+  assert.equal(task2.bucketOrderHint, '8584B')
+  assert.equal(task2.bucketFormatEtag, 'W/"bf2-1"')
+
+  // 429 durante forceRefresh preserva cache anterior de bucketTaskBoardFormat
+  force429OnFormats = true
+  const s429: any = await worker.request('planner.get', { refresh: true })
+  assert.equal(s429.tasks.find((t: any) => t.id === 't1')?.bucketOrderHint, '8584Z')
+  force429OnFormats = false
+
+  // Reordenação vertical no mesmo bucket: apenas PATCH /bucketTaskBoardFormat com If-Match
+  const callsBeforeReorder = calls.length
+  const reordered: any = await worker.request('task.update', {
+    id: 't1',
+    bucketFormatEtag: 'W/"bf1-1"',
+    patch: { bucketOrderHint: ' 8584B!' }
+  })
+  assert.equal(reordered.conflict, undefined)
+  assert.equal(reordered.task.bucketOrderHint, '85840')
+  const reorderPatches = calls.slice(callsBeforeReorder).filter((c) => c.method === 'PATCH')
+  assert.equal(reorderPatches.length, 1)
+  assert.equal(reorderPatches[0].path, '/planner/tasks/t1/bucketTaskBoardFormat')
+  assert.equal(reorderPatches[0].ifMatch, 'W/"bf1-1"')
+  assert.deepEqual(reorderPatches[0].body, { orderHint: ' 8584B!' })
+
+  // Conflito 409 no PATCH /bucketTaskBoardFormat recarrega formato autoritativo
+  force409OnFormatPatch = true
+  const c409: any = await worker.request('task.update', {
+    id: 't1',
+    bucketFormatEtag: reordered.task.bucketFormatEtag,
+    patch: { bucketOrderHint: ' 8584A!' }
+  })
+  assert.equal(c409.conflict, true)
+  assert.equal(c409.task.bucketOrderHint, '8584Y')
+  assert.equal(c409.task.bucketFormatEtag, 'W/"bf1-409"')
+
+  // Movimentação de bucket + posição: PATCH /tasks/{id}, GET /bucketTaskBoardFormat pós-move, PATCH /bucketTaskBoardFormat
+  const callsBeforeMove = calls.length
+  const moved: any = await worker.request('task.update', {
+    id: 't1',
+    etag: 'W/"t1-1"',
+    patch: { bucketId: 'b2', bucketOrderHint: ' 8585A!' }
+  })
+  assert.equal(moved.conflict, undefined)
+  assert.equal(moved.task.bucketId, 'b2')
+  assert.equal(moved.task.bucketOrderHint, '85850')
+  const movePatches = calls.slice(callsBeforeMove).filter((c) => c.method === 'PATCH')
+  assert.deepEqual(
+    movePatches.map((c) => [c.path, c.ifMatch, c.body]),
+    [
+      ['/planner/tasks/t1', 'W/"t1-1"', { bucketId: 'b2' }],
+      ['/planner/tasks/t1/bucketTaskBoardFormat', 'W/"bf1-postmove"', { orderHint: ' 8585A!' }]
+    ]
+  )
+
   await worker.deactivate()
 })

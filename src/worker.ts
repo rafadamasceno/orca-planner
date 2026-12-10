@@ -3,8 +3,8 @@
 // Lê do Microsoft Graph os planos visíveis, buckets ordenados (incluindo vazios), cards atribuídos
 // a você e cards dos planos visíveis, categorias dos planos e nomes/fotos 48x48 via User.ReadBasic.All
 // (exclusivamente em memória do worker, com fallback gracioso em 403/404).
-// Aplica edições via PATCH com ETag (If-Match) em /planner/tasks/{id}, /planner/tasks/{id}/details
-// e /planner/buckets/{id}, tratando 409/412 de forma explícita.
+// Aplica edições via PATCH com ETag (If-Match) em /planner/tasks/{id}, /planner/tasks/{id}/details,
+// /planner/tasks/{id}/bucketTaskBoardFormat e /planner/buckets/{id}, tratando 409/412 de forma explícita.
 // O conteúdo dos cards é de terceiros: a UI só exibe texto puro e envia edições explícitas do usuário.
 import { randomUUID } from 'node:crypto'
 import type { OrcaWorkerApi } from 'orca/worker'
@@ -35,7 +35,21 @@ const BLOCKED_RETRY_MS = 15 * 60_000
 const MAX_DETAILS_CACHE = 100
 const MAX_USER_CACHE = 500
 const MAX_USER_LOOKUPS_PER_LOAD = 50
+const BUCKET_FORMAT_CONCURRENCY = 5
 const CATEGORY_KEY = /^category(\d+)$/
+
+export interface BucketBoardFormat {
+  orderHint: string
+  etag?: string
+}
+
+export function extractBucketBoardFormat(raw: any): BucketBoardFormat | null {
+  if (!raw || typeof raw !== 'object') return null
+  const orderHint = typeof raw.orderHint === 'string' ? raw.orderHint.trim() : ''
+  const etag = typeof raw['@odata.etag'] === 'string' && raw['@odata.etag'].trim() ? raw['@odata.etag'].trim() : undefined
+  if (!orderHint && !etag) return null
+  return { orderHint, ...(etag ? { etag } : {}) }
+}
 
 export type WorkerGraph = Pick<Graph, 'get' | 'list' | 'patch'> & Partial<Pick<Graph, 'getPhoto'>>
 
@@ -206,6 +220,7 @@ function mapTask(
     meDisplayName?: string | null
     users?: Record<string, string>
     photos?: Record<string, string | null>
+    bucketFormats?: Record<string, BucketBoardFormat>
   } = {}
 ): TaskInfo {
   const id = String(t.id)
@@ -215,6 +230,9 @@ function mapTask(
   const etag = typeof t['@odata.etag'] === 'string' && t['@odata.etag'].trim() ? t['@odata.etag'] : undefined
   const appliedCategories = extractAppliedCategories(t.appliedCategories)
   const orderHint = typeof t.orderHint === 'string' && t.orderHint ? t.orderHint : undefined
+  const fmt = opts.bucketFormats?.[id]
+  const bucketOrderHint = (fmt?.orderHint?.trim() ? fmt.orderHint.trim() : undefined) ?? orderHint
+  const bucketFormatEtag = fmt?.etag?.trim() ? fmt.etag.trim() : undefined
   const assignees: AssigneeInfo[] = assigneeIds.map((uid) => {
     const isMe = Boolean(opts.meId && uid === opts.meId)
     const resolved = opts.users?.[uid]?.trim()
@@ -247,7 +265,9 @@ function mapTask(
     assigneeCount: assignedToMe ? Math.max(rawAssignees, 1) : rawAssignees,
     ...(assigneeIds.length > 0 ? { assigneeIds, assignees } : {}),
     ...(appliedCategories.length > 0 ? { appliedCategories } : {}),
-    ...(orderHint ? { orderHint } : {})
+    ...(orderHint ? { orderHint } : {}),
+    ...(bucketOrderHint ? { bucketOrderHint } : {}),
+    ...(bucketFormatEtag ? { bucketFormatEtag } : {})
   }
 }
 
@@ -258,6 +278,7 @@ export function buildSnapshot(input: {
   planTasks?: Record<string, any[]>
   buckets: Record<string, any[]>
   planDetails?: Record<string, any>
+  bucketFormats?: Record<string, BucketBoardFormat>
   users?: Record<string, string>
   photos?: Record<string, string | null>
   me?: { id: string; displayName: string; photoDataUrl?: string | null } | null
@@ -306,7 +327,8 @@ export function buildSnapshot(input: {
       meId,
       meDisplayName,
       users: input.users,
-      photos: input.photos
+      photos: input.photos,
+      bucketFormats: input.bucketFormats
     })
   )
 
@@ -556,6 +578,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
   let pendingFocusTaskId: string | null = null
   const detailsCache = new Map<string, TaskDetails>()
   const planDetailsCache = new Map<string, any>()
+  const bucketFormatCache = new Map<string, BucketBoardFormat>()
   const userCache = new Map<string, string>()
   const photoCache = new Map<string, string | null>()
   const missingUsers = new Set<string>()
@@ -567,8 +590,15 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
     photoCache.clear()
     missingUsers.clear()
     planDetailsCache.clear()
+    bucketFormatCache.clear()
     meCache = undefined
     usersPermissionDenied = false
+  }
+
+  const bucketFormatsRecord = (): Record<string, BucketBoardFormat> => {
+    const out: Record<string, BucketBoardFormat> = {}
+    for (const [k, v] of bucketFormatCache.entries()) out[k] = v
+    return out
   }
 
   const cacheUser = (id: string, displayName: string) => {
@@ -722,6 +752,59 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
     return { me: meCache ?? null, users: usersRecord(), photos: photosRecord() }
   }
 
+  const fetchBucketFormats = async (
+    allRawTasks: any[],
+    visiblePlanSet: Set<string>,
+    forceRefresh: boolean
+  ): Promise<Record<string, BucketBoardFormat>> => {
+    const prevFormats = new Map(bucketFormatCache)
+    if (forceRefresh) bucketFormatCache.clear()
+
+    const targetIds: string[] = []
+    const seen = new Set<string>()
+    for (const t of allRawTasks) {
+      const id = String(t?.id ?? '')
+      const planId = String(t?.planId ?? '')
+      if (!id || seen.has(id)) continue
+      if (planId && !visiblePlanSet.has(planId)) continue
+      if (Number(t?.percentComplete ?? 0) >= 100) continue
+      seen.add(id)
+      if (!forceRefresh && bucketFormatCache.has(id)) continue
+      targetIds.push(id)
+    }
+
+    let throttledOrOffline = false
+    for (let i = 0; i < targetIds.length; i += BUCKET_FORMAT_CONCURRENCY) {
+      if (throttledOrOffline) break
+      const batch = targetIds.slice(i, i + BUCKET_FORMAT_CONCURRENCY)
+      await Promise.all(
+        batch.map(async (id) => {
+          try {
+            const raw = await graph.get(`/planner/tasks/${encodeURIComponent(id)}/bucketTaskBoardFormat`)
+            const fmt = extractBucketBoardFormat(raw)
+            if (fmt) bucketFormatCache.set(id, fmt)
+          } catch (e: any) {
+            if (e instanceof PlannerError && (e.code === 'throttled' || e.httpStatus === 429 || e.code === 'offline')) {
+              throttledOrOffline = true
+              const prev = prevFormats.get(id)
+              if (prev) bucketFormatCache.set(id, prev)
+              log(`bucketTaskBoardFormat: interrompendo lote (${e.code})`)
+              return
+            }
+            log(`bucketTaskBoardFormat ${id}: ${e?.message ?? e}`)
+          }
+        })
+      )
+    }
+
+    if (throttledOrOffline) {
+      for (const [id, prev] of prevFormats.entries()) {
+        if (!bucketFormatCache.has(id)) bucketFormatCache.set(id, prev)
+      }
+    }
+    return bucketFormatsRecord()
+  }
+
   const fetchAll = async (forceRefresh = false): Promise<Snapshot> => {
     if (forceRefresh) {
       planDetailsCache.clear()
@@ -784,9 +867,26 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
 
     const allRawTasks: any[] = [...tasks]
     for (const list of Object.values(planTasks)) allRawTasks.push(...list)
-    const { me, users, photos } = await resolveProfiles(allRawTasks)
+    const visiblePlanSet = new Set(bucketPlanIds)
+    const [{ me, users, photos }, bucketFormats] = await Promise.all([
+      resolveProfiles(allRawTasks),
+      fetchBucketFormats(allRawTasks, visiblePlanSet, forceRefresh)
+    ])
 
-    const next = buildSnapshot({ plans, tasks, planTasks, buckets, planDetails, users, photos, me, hidden: hiddenIds, tenantId, now: now() })
+    const next = buildSnapshot({
+      plans,
+      tasks,
+      planTasks,
+      buckets,
+      planDetails,
+      bucketFormats,
+      users,
+      photos,
+      me,
+      hidden: hiddenIds,
+      tenantId,
+      now: now()
+    })
     detailsCache.clear()
     return next
   }
@@ -862,14 +962,26 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
     return null
   }
 
-  const applyFreshTask = async (rawTask: any): Promise<TaskInfo> => {
+  const applyFreshTask = async (rawTask: any, bucketFormatOverride?: BucketBoardFormat | null): Promise<TaskInfo> => {
     const snap = await ensureSnapshot()
     const bucketName = new Map<string, string>()
     for (const b of snap?.buckets ?? []) bucketName.set(b.id, b.name)
     const id = String(rawTask.id)
     const prev = snap?.tasks.find((t) => t.id === id)
     const rawBucketId = rawTask.bucketId ? String(rawTask.bucketId) : undefined
-    const fallbackBucket = rawBucketId && rawBucketId === prev?.bucketId ? prev.bucketName : ''
+    const sameBucket = Boolean(rawBucketId && rawBucketId === prev?.bucketId)
+    const fallbackBucket = sameBucket && prev ? prev.bucketName : ''
+    if (bucketFormatOverride) {
+      bucketFormatCache.set(id, bucketFormatOverride)
+    } else if (!sameBucket) {
+      bucketFormatCache.delete(id)
+    }
+    const fmt =
+      bucketFormatOverride ??
+      bucketFormatCache.get(id) ??
+      (sameBucket && (prev?.bucketOrderHint || prev?.bucketFormatEtag)
+        ? { orderHint: prev.bucketOrderHint ?? '', ...(prev.bucketFormatEtag ? { etag: prev.bucketFormatEtag } : {}) }
+        : undefined)
     const meId = meCache?.id ?? snap?.meId ?? null
     const meDisplayName = meCache?.displayName ?? snap?.meDisplayName ?? null
     const rawAssigneeIds = extractAssigneeIds(rawTask.assignments)
@@ -879,7 +991,8 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
       meId,
       meDisplayName,
       users: usersRecord(),
-      photos: photosRecord()
+      photos: photosRecord(),
+      ...(fmt ? { bucketFormats: { [id]: fmt } } : {})
     })
     if (snap) {
       const idx = snap.tasks.findIndex((t) => t.id === id)
@@ -894,6 +1007,26 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
       await publish({ ...snap, plans, tasks })
     }
     return fresh
+  }
+
+  const applyFreshBucketFormat = async (id: string, fmt: BucketBoardFormat | null): Promise<TaskInfo> => {
+    if (fmt) bucketFormatCache.set(id, fmt)
+    const snap = await ensureSnapshot()
+    const idx = snap?.tasks.findIndex((t) => t.id === id) ?? -1
+    if (snap && idx >= 0) {
+      const cur = snap.tasks[idx]
+      const nextBucketOrderHint = (fmt?.orderHint?.trim() ? fmt.orderHint.trim() : undefined) ?? cur.orderHint
+      const nextEtag = fmt?.etag?.trim() ? fmt.etag.trim() : cur.bucketFormatEtag
+      const updated: TaskInfo = {
+        ...cur,
+        ...(nextBucketOrderHint ? { bucketOrderHint: nextBucketOrderHint } : {}),
+        ...(nextEtag ? { bucketFormatEtag: nextEtag } : {})
+      }
+      const tasks = snap.tasks.map((t, i) => (i === idx ? updated : t))
+      await publish({ ...snap, tasks })
+      return updated
+    }
+    return applyFreshTask(await graph.get(`/planner/tasks/${encodeURIComponent(id)}`), fmt)
   }
 
   const applyFreshBucket = async (rawBucket: any, fallbackPlanId = ''): Promise<PlanBucket> => {
@@ -980,14 +1113,58 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
   )
   orca.panels.handle(
     'task.update',
-    wrap(async (input: { id: string; etag?: string; patch: TaskPatch }): Promise<TaskUpdateResult> => {
+    wrap(async (input: { id: string; etag?: string; bucketFormatEtag?: string; patch: TaskPatch }): Promise<TaskUpdateResult> => {
       const id = String(input?.id ?? '').trim()
       if (!id) throw new PlannerError('invalid', 'ID do card inválido.')
-      const body = buildTaskPatchBody(input?.patch ?? {})
+      const rawPatch: TaskPatch = input?.patch ?? {}
+      const { bucketOrderHint, ...taskFields } = rawPatch
+      const hasBucketOrderHint = bucketOrderHint !== undefined
+      if (hasBucketOrderHint && (typeof bucketOrderHint !== 'string' || bucketOrderHint.length === 0)) {
+        throw new PlannerError('invalid', 'OrderHint do bucket inválido.')
+      }
+      const hasTaskFields = Object.values(taskFields).some((v) => v !== undefined)
+      if (!hasTaskFields && !hasBucketOrderHint) {
+        throw new PlannerError('invalid', 'Nenhuma alteração informada para o card.')
+      }
+
       const snap = await ensureSnapshot()
       const currentTask = snap?.tasks.find((t) => t.id === id)
-      const etag = typeof input?.etag === 'string' && input.etag.trim() ? input.etag.trim() : currentTask?.etag
       const taskPath = `/planner/tasks/${encodeURIComponent(id)}`
+      const formatPath = `${taskPath}/bucketTaskBoardFormat`
+
+      // Caso 1: apenas reordenação vertical no mesmo bucket (PATCH exclusivo em /bucketTaskBoardFormat)
+      if (!hasTaskFields && hasBucketOrderHint) {
+        const formatEtag =
+          (typeof input?.bucketFormatEtag === 'string' && input.bucketFormatEtag.trim() ? input.bucketFormatEtag.trim() : undefined) ??
+          bucketFormatCache.get(id)?.etag ??
+          currentTask?.bucketFormatEtag
+        if (!formatEtag) {
+          const freshFmt = extractBucketBoardFormat(await graph.get(formatPath))
+          const task = await applyFreshBucketFormat(id, freshFmt)
+          return {
+            task,
+            conflict: true,
+            message: 'Ordem atual do card carregada do Planner. Tente reorganizar novamente.'
+          }
+        }
+        try {
+          await graph.patch(formatPath, formatEtag, { orderHint: bucketOrderHint })
+          const freshFmt = extractBucketBoardFormat(await graph.get(formatPath))
+          const task = await applyFreshBucketFormat(id, freshFmt)
+          return { task }
+        } catch (e: any) {
+          if (e instanceof PlannerError && e.code === 'conflict') {
+            const freshFmt = extractBucketBoardFormat(await graph.get(formatPath))
+            const task = await applyFreshBucketFormat(id, freshFmt)
+            return { task, conflict: true, message: e.message }
+          }
+          throw e
+        }
+      }
+
+      // Caso 2: campos do card em /planner/tasks/{id} (com opcional reposicionamento em /bucketTaskBoardFormat)
+      const body = buildTaskPatchBody(taskFields)
+      const etag = typeof input?.etag === 'string' && input.etag.trim() ? input.etag.trim() : currentTask?.etag
       if (!etag) {
         const task = await applyFreshTask(await graph.get(taskPath))
         return {
@@ -998,11 +1175,33 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
       }
       try {
         await graph.patch(taskPath, etag, body)
-        const task = await applyFreshTask(await graph.get(taskPath))
+        let freshFmt: BucketBoardFormat | null = null
+        if (hasBucketOrderHint) {
+          const postMoveFmt = extractBucketBoardFormat(await graph.get(formatPath))
+          if (postMoveFmt?.etag) {
+            await graph.patch(formatPath, postMoveFmt.etag, { orderHint: bucketOrderHint })
+            freshFmt = extractBucketBoardFormat(await graph.get(formatPath))
+          } else {
+            freshFmt = postMoveFmt
+          }
+        } else if (taskFields.bucketId !== undefined) {
+          try {
+            freshFmt = extractBucketBoardFormat(await graph.get(formatPath))
+          } catch (e: any) {
+            log(`bucketTaskBoardFormat post-move ${id}: ${e?.message ?? e}`)
+          }
+        }
+        const task = await applyFreshTask(await graph.get(taskPath), freshFmt)
         return { task }
       } catch (e: any) {
         if (e instanceof PlannerError && e.code === 'conflict') {
-          const task = await applyFreshTask(await graph.get(taskPath))
+          let freshFmt: BucketBoardFormat | null = null
+          if (hasBucketOrderHint) {
+            try {
+              freshFmt = extractBucketBoardFormat(await graph.get(formatPath))
+            } catch {}
+          }
+          const task = await applyFreshTask(await graph.get(taskPath), freshFmt)
           return { task, conflict: true, message: e.message }
         }
         throw e

@@ -116,42 +116,54 @@ export function normalizeSearch(text: string): string {
     .trim()
 }
 
-/** Comparação ordinal DECRESCENTE de `orderHint` (buckets e cards, paridade exata com o Microsoft Planner Web). */
-export function comparePlannerOrderHint(a: string, b: string): number {
+/** Comparação ordinal CRESCENTE de `orderHint` para cards no quadro de buckets (`bucketTaskBoardFormat.orderHint` / `task.orderHint`). */
+export function compareOrderHint(a: string, b: string): number {
+  if (!a && !b) return 0
+  if (!a) return 1
+  if (!b) return -1
+  return a < b ? -1 : a > b ? 1 : 0
+}
+
+/** Comparação ordinal DECRESCENTE de `orderHint` para buckets (`plannerBucket.orderHint`, paridade com o Microsoft Planner Web). */
+export function compareBucketOrderHint(a: string, b: string): number {
   if (!a && !b) return 0
   if (!a) return 1
   if (!b) return -1
   return a > b ? -1 : a < b ? 1 : 0
 }
 
-/** Alias semântico para ordenação DECRESCENTE de `orderHint` de buckets. */
-export const compareBucketOrderHint = comparePlannerOrderHint
-
-/** Alias semântico para ordenação DECRESCENTE de `orderHint` de cards/buckets no Planner. */
-export const compareOrderHint = comparePlannerOrderHint
-
 /**
- * Calcula o `orderHint` oficial do Microsoft Planner em ordem DECRESCENTE
- * (esquerda -> direita em buckets; topo -> fundo em cards dentro de um bucket).
+ * Calcula o `orderHint` oficial do Microsoft Planner para posicionar um card em ordem CRESCENTE
+ * (topo -> fundo dentro de um bucket via `bucketTaskBoardFormat.orderHint`).
  * O Graph interpreta `"<A> <B>!"` gerando `R` tal que `A < R < B` em ASCII crescente:
- * - Início/topo (`!prevBefore`): `"<nextAfter> !"` gera `R > nextAfter`
- * - Fim/fundo (`!nextAfter`): `" <prevBefore>!"` gera `R < prevBefore`
- * - Meio: `"<nextAfter> <prevBefore>!"` gera `nextAfter < R < prevBefore`
+ * - Topo (`!prevTop`): `" <nextBottom>!"` gera `R < nextBottom`
+ * - Fundo (`!nextBottom`): `"<prevTop> !"` gera `R > prevTop`
+ * - Meio: `"<prevTop> <nextBottom>!"` gera `prevTop < R < nextBottom`
  */
-export function computePlannerOrderHint(prevBeforeHint?: string | null, nextAfterHint?: string | null): string {
-  const prevBefore = typeof prevBeforeHint === 'string' ? prevBeforeHint : ''
-  const nextAfter = typeof nextAfterHint === 'string' ? nextAfterHint : ''
-  if (!prevBefore && !nextAfter) return ' !'
-  if (!prevBefore) return `${nextAfter} !`
-  if (!nextAfter) return ` ${prevBefore}!`
-  return `${nextAfter} ${prevBefore}!`
+export function computeOrderHint(prevTopHint?: string | null, nextBottomHint?: string | null): string {
+  const prev = typeof prevTopHint === 'string' ? prevTopHint : ''
+  const next = typeof nextBottomHint === 'string' ? nextBottomHint : ''
+  if (!prev && !next) return ' !'
+  if (!prev) return ` ${next}!`
+  if (!next) return `${prev} !`
+  return `${prev} ${next}!`
 }
 
-/** Alias semântico para cálculo de `orderHint` DECRESCENTE de buckets. */
-export const computeBucketOrderHint = computePlannerOrderHint
-
-/** Alias semântico para cálculo de `orderHint` DECRESCENTE de cards/buckets no Planner. */
-export const computeOrderHint = computePlannerOrderHint
+/**
+ * Calcula o `orderHint` oficial do Microsoft Planner para posicionar um bucket em ordem DECRESCENTE
+ * (esquerda -> direita). O Graph interpreta `"<A> <B>!"` gerando `R` tal que `A < R < B`:
+ * - Esquerda (`!prevLeft`): `"<nextRight> !"` gera `R > nextRight`
+ * - Direita (`!nextRight`): `" <prevLeft>!"` gera `R < prevLeft`
+ * - Meio: `"<nextRight> <prevLeft>!"` gera `nextRight < R < prevLeft`
+ */
+export function computeBucketOrderHint(prevLeftHint?: string | null, nextRightHint?: string | null): string {
+  const prevLeft = typeof prevLeftHint === 'string' ? prevLeftHint : ''
+  const nextRight = typeof nextRightHint === 'string' ? nextRightHint : ''
+  if (!prevLeft && !nextRight) return ' !'
+  if (!prevLeft) return `${nextRight} !`
+  if (!nextRight) return ` ${prevLeft}!`
+  return `${nextRight} ${prevLeft}!`
+}
 
 export function statusLabel(pct: number): string {
   return pct >= 100 ? 'Concluída' : pct > 0 ? 'Em andamento' : 'Não iniciada'
@@ -588,14 +600,18 @@ export function filterBoardTasks(snapshot: Snapshot, filters: BoardFilters, now 
   })
 }
 
-/** Ordenação dentro de uma coluna do Quadro: respeita `orderHint` DECRESCENTE em Bucket (paridade Planner Web). */
+/** Ordenação dentro de uma coluna do Quadro: respeita `bucketOrderHint || orderHint` CRESCENTE em Bucket. */
 export function sortColumnTasks(tasks: TaskInfo[], respectOrderHint = false): TaskInfo[] {
   const rank = (t: TaskInfo) => (t.percentComplete >= 100 ? 2 : t.percentComplete > 0 ? 0 : 1)
   const due = (t: TaskInfo) => (t.dueDateTime ? Date.parse(t.dueDateTime) : Number.MAX_SAFE_INTEGER)
   return [...tasks].sort((a, b) => {
-    if (respectOrderHint && (a.orderHint || b.orderHint)) {
-      const oh = comparePlannerOrderHint(a.orderHint ?? '', b.orderHint ?? '')
-      if (oh !== 0) return oh
+    if (respectOrderHint) {
+      const ah = a.bucketOrderHint || a.orderHint || ''
+      const bh = b.bucketOrderHint || b.orderHint || ''
+      if (ah || bh) {
+        const oh = compareOrderHint(ah, bh)
+        if (oh !== 0) return oh
+      }
     }
     const r = rank(a) - rank(b)
     if (r !== 0) return r
@@ -733,11 +749,11 @@ export function buildCardDropPatch(opts: {
       const currentIdx = targetColumn.openTasks.findIndex((t) => t.id === task.id)
       if (currentIdx === clampedIdx) return null
     }
-    const prevTopHint = clampedIdx > 0 ? siblings[clampedIdx - 1]?.orderHint : ''
-    const nextBottomHint = clampedIdx < siblings.length ? siblings[clampedIdx]?.orderHint : ''
-    const orderHint = computePlannerOrderHint(prevTopHint, nextBottomHint)
+    const prevTopHint = clampedIdx > 0 ? siblings[clampedIdx - 1]?.bucketOrderHint || siblings[clampedIdx - 1]?.orderHint || '' : ''
+    const nextBottomHint = clampedIdx < siblings.length ? siblings[clampedIdx]?.bucketOrderHint || siblings[clampedIdx]?.orderHint || '' : ''
+    const bucketOrderHint = computeOrderHint(prevTopHint, nextBottomHint)
     return {
-      patch: sameBucket ? { orderHint } : { bucketId: targetColumn.bucketId, orderHint }
+      patch: sameBucket ? { bucketOrderHint } : { bucketId: targetColumn.bucketId, bucketOrderHint }
     }
   }
 

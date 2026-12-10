@@ -809,7 +809,7 @@ function mountBoard(): void {
   async function saveTaskPatch(
     taskId: string,
     patch: TaskPatch,
-    opts: { etag?: string; surface?: 'modal' | 'board' } = {}
+    opts: { etag?: string; bucketFormatEtag?: string; surface?: 'modal' | 'board' } = {}
   ): Promise<TaskUpdateResult | null> {
     if (state.savingTask) return null
     state.savingTask = true
@@ -820,9 +820,10 @@ function mountBoard(): void {
     try {
       const curTask = state.snapshot?.tasks.find((t) => t.id === taskId)
       const etag = opts.etag ?? curTask?.etag
+      const bucketFormatEtag = opts.bucketFormatEtag ?? curTask?.bucketFormatEtag
       const res = (await orca.plugin.request(
         'task.update',
-        { id: taskId, ...(etag ? { etag } : {}), patch },
+        { id: taskId, ...(etag ? { etag } : {}), ...(bucketFormatEtag ? { bucketFormatEtag } : {}), patch },
         { timeoutMs: 30_000 }
       )) as TaskUpdateResult
       applyTaskLocally(res.task)
@@ -1227,7 +1228,11 @@ function mountBoard(): void {
           showBoardNotice({ tone: 'warning', text: result.error }, 5000)
           return
         }
-        void saveTaskPatch(draggedTask.id, result.patch, { etag: draggedTask.etag, surface: 'board' })
+        void saveTaskPatch(draggedTask.id, result.patch, {
+          etag: draggedTask.etag,
+          bucketFormatEtag: draggedTask.bucketFormatEtag,
+          surface: 'board'
+        })
       })
     }
 
@@ -1482,7 +1487,11 @@ function mountBoard(): void {
         showBoardNotice({ tone: 'warning', text: result.error }, 5000)
         return
       }
-      void saveTaskPatch(draggedTask.id, result.patch, { etag: draggedTask.etag, surface: 'board' })
+      void saveTaskPatch(draggedTask.id, result.patch, {
+        etag: draggedTask.etag,
+        bucketFormatEtag: draggedTask.bucketFormatEtag,
+        surface: 'board'
+      })
     })
 
     if (col.openTasks.length === 0 && col.completedTasks.length === 0) {
