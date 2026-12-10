@@ -397,7 +397,6 @@ export function serializeBoardPrefs(state: {
 
 export function hasActiveFilters(filters: BoardFilters): boolean {
   return (
-    filters.planId !== DEFAULT_FILTERS.planId ||
     filters.query.trim() !== '' ||
     filters.assignee !== DEFAULT_FILTERS.assignee ||
     filters.status !== DEFAULT_FILTERS.status ||

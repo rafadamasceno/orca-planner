@@ -1483,3 +1483,36 @@ test('buildSnapshot ordena buckets em ordem DECRESCENTE de orderHint com valores
     ]
   )
 })
+
+test('worker panel.focusTask emite planner.focusTask, mantém pendente até consumeFocusTask e limpa em disconnect', async () => {
+  let disconnected = false
+  const auth = stubAuth({
+    getAccessToken: async () => {
+      if (disconnected) throw new PlannerError('needs-setup', 'Desconectado.')
+      return 'token-falso'
+    },
+    disconnect: async () => {
+      disconnected = true
+    }
+  })
+  const graph = createGraph({ auth, fetchImpl: fakeGraphFetch([]) })
+  const host = mockHost({ settings: { tenantId: 't' } })
+  const worker = await mountWorker({ default: (orca: any) => main.default(orca, { auth, graph, now: () => 800 }), deactivate: main.deactivate } as any, { host })
+
+  await assert.rejects(() => worker.request('panel.focusTask', { taskId: '   ' }), /inválido/i)
+  assert.deepEqual(await worker.request('panel.consumeFocusTask'), { taskId: null })
+
+  const res: any = await worker.request('panel.focusTask', { taskId: 't1' })
+  assert.deepEqual(res, { ok: true })
+  assert.ok(worker.posts.some((p) => p.event === 'planner.focusTask' && (p.payload as any)?.taskId === 't1'))
+
+  // Consome uma única vez
+  assert.deepEqual(await worker.request('panel.consumeFocusTask'), { taskId: 't1' })
+  assert.deepEqual(await worker.request('panel.consumeFocusTask'), { taskId: null })
+
+  // Disconnect também limpa task pendente
+  await worker.request('panel.focusTask', { taskId: 't2' })
+  await worker.request('auth.disconnect')
+  assert.deepEqual(await worker.request('panel.consumeFocusTask'), { taskId: null })
+  await worker.deactivate()
+})

@@ -308,3 +308,52 @@ test('7. Drag & Drop: cards entre colunas (Bucket, Status, Atribuído a), bloque
   const assigneeColsAfterReload = await page.locator('section.column').evaluateAll((els) => els.map((e) => e.dataset.colId))
   expect(assigneeColsAfterReload.indexOf('assignee:u-ana')).toBeLessThan(assigneeColsAfterReload.indexOf('assignee:me'))
 })
+
+test('8. Selecionar plano não exibe Limpar filtros e Limpar filtros mantém o plano selecionado', async ({ page }) => {
+  const clearBtn = page.getByRole('button', { name: 'Limpar filtros' })
+  await expect(clearBtn).toBeHidden()
+
+  // Selecionar plano p1 é contexto/navegação — não deve exibir "Limpar filtros".
+  await page.locator('[data-filter="plan"]').click()
+  await page.locator('[data-popover="plan"] [data-value="p1"]').click()
+  await expect(page.locator('[data-filter="plan"]')).toContainText('Platform Team')
+  await expect(clearBtn).toBeHidden()
+
+  // Ativar filtro de prioridade e busca dentro de p1 exibe "Limpar filtros".
+  await page.locator('[data-filter="priority"]').click()
+  await page.locator('[data-popover="priority"] [data-value="urgent"]').click()
+  await page.getByLabel('Buscar cards').fill('certificado')
+  await expect(clearBtn).toBeVisible()
+
+  // Clicar em "Limpar filtros" limpa busca e prioridade mas mantém Platform Team (p1) selecionado.
+  await clearBtn.click()
+  await expect(clearBtn).toBeHidden()
+  await expect(page.locator('[data-filter="plan"]')).toContainText('Platform Team')
+  await expect(page.locator('[data-filter="priority"]')).toContainText('Qualquer prioridade')
+  await expect(page.getByLabel('Buscar cards')).toHaveValue('')
+})
+
+test('9. Botão Enviar para o painel lateral no card (sem abrir modal) e no Modal chama panel.focusTask', async ({ page }) => {
+  await page.evaluate(() => window.__orcaMock.clearRequests())
+
+  // Clique no botão do card t1 envia panel.focusTask e NÃO abre o modal.
+  const cardSidebarBtn = page.locator('.card[data-task-id="t1"] [data-action="send-to-sidebar"]')
+  await expect(cardSidebarBtn).toBeVisible()
+  await cardSidebarBtn.click()
+
+  await expect(page.locator('[role="dialog"]')).toHaveCount(0)
+  await expect(page.locator('.banner')).toContainText('painel lateral')
+  const cardCall = await page.evaluate(() => window.__orcaMock.requests.find((r) => r.name === 'panel.focusTask'))
+  expect(cardCall?.input).toEqual({ taskId: 't1' })
+
+  // Abrir o modal de t1 e clicar no botão Enviar para o painel lateral no cabeçalho do modal.
+  await page.evaluate(() => window.__orcaMock.clearRequests())
+  await page.locator('.card[data-task-id="t1"]').click()
+  const modal = page.locator('[role="dialog"]')
+  await expect(modal).toBeVisible()
+
+  await modal.locator('[data-action="send-to-sidebar"]').click()
+  await expect(modal.locator('[data-testid="modal-notice"]')).toContainText('painel lateral')
+  const modalCall = await page.evaluate(() => window.__orcaMock.requests.find((r) => r.name === 'panel.focusTask'))
+  expect(modalCall?.input).toEqual({ taskId: 't1' })
+})

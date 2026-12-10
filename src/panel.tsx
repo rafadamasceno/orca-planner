@@ -427,11 +427,30 @@ async function togglePlan(id: string, shown: boolean): Promise<void> {
   set(snap, await plugin.request('plans.set', { id, shown }))
 }
 
+async function focusTaskFromBoard(taskId: string, clearPending = false): Promise<void> {
+  const id = String(taskId ?? '').trim()
+  if (!id) return
+  if (clearPending) {
+    void plugin.request('panel.consumeFocusTask').catch(() => null)
+  }
+  let currentSnap = read(snap)
+  if (!currentSnap?.tasks.some((t) => t.id === id)) {
+    await loadSnapshot(false)
+    currentSnap = read(snap)
+  }
+  if (currentSnap?.tasks.some((t) => t.id === id)) {
+    openTask(id)
+  }
+}
+
 export function setup(ctx: PanelContext): void {
   ctx.subscriptions.push(
     plugin.on('planner.changed', () => {
       void plugin.request('planner.get', {}).then((s) => set(snap, s))
       void refreshInfo()
+    }),
+    plugin.on('planner.focusTask', ({ taskId }) => {
+      void focusTaskFromBoard(taskId, true)
     })
   )
   void (async () => {
@@ -442,6 +461,10 @@ export function setup(ctx: PanelContext): void {
       if (i.tenantId && !read(tenantDraft)) set(tenantDraft, i.tenantId)
     }
     await loadSnapshot()
+    const pending = await plugin.request('panel.consumeFocusTask').catch(() => null)
+    if (pending?.taskId) {
+      await focusTaskFromBoard(pending.taskId, false)
+    }
   })()
 }
 

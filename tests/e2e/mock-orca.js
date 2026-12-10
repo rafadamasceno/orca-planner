@@ -414,6 +414,10 @@
         sortBuckets()
         return { bucket: JSON.parse(JSON.stringify(bucket)) }
       }
+      case 'panel.focusTask': {
+        if (!input?.taskId) throw new Error('ID do card inválido.')
+        return { ok: true }
+      }
       default:
         throw new Error(`Método mock não suportado: ${name}`)
     }

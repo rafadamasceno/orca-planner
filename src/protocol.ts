@@ -208,9 +208,15 @@ declare module 'orca' {
     'board.prefs.get': { output: BoardPrefs }
     /** Salva preferências do dashboard em tela cheia (`storage:own`). */
     'board.prefs.set': { input: BoardPrefs; output: BoardPrefs }
+    /** Envia um card do dashboard para abrir em destaque no painel lateral. */
+    'panel.focusTask': { input: { taskId: string }; output: { ok: true } }
+    /** Consome (lê e limpa) um card pendente enviado ao painel lateral antes de ele abrir. */
+    'panel.consumeFocusTask': { output: { taskId: string | null } }
   }
   interface PluginPanelEvents {
     /** Enviado a cada retrato novo e quando o login termina. */
     'planner.changed': { fetchedAt: number | null; status: Status }
+    /** Solicita ao painel lateral abrir os detalhes do card indicado. */
+    'planner.focusTask': { taskId: string }
   }
 }

@@ -553,6 +553,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
   let snapshot: Snapshot | null = null
   let loading: Promise<Snapshot> | null = null
   let timer: ReturnType<typeof setTimeout> | null = null
+  let pendingFocusTaskId: string | null = null
   const detailsCache = new Map<string, TaskDetails>()
   const planDetailsCache = new Map<string, any>()
   const userCache = new Map<string, string>()
@@ -1086,6 +1087,28 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
       return clean
     })
   )
+  orca.panels.handle(
+    'panel.focusTask',
+    wrap(async (input: { taskId: string }): Promise<{ ok: true }> => {
+      const taskId = String(input?.taskId ?? '').trim()
+      if (!taskId) throw new PlannerError('invalid', 'ID do card inválido.')
+      pendingFocusTaskId = taskId
+      try {
+        orca.panels.post('planner.focusTask', { taskId })
+      } catch (e: any) {
+        log(`post focusTask: ${e.message}`)
+      }
+      return { ok: true }
+    })
+  )
+  orca.panels.handle(
+    'panel.consumeFocusTask',
+    wrap(async (): Promise<{ taskId: string | null }> => {
+      const taskId = pendingFocusTaskId
+      pendingFocusTaskId = null
+      return { taskId }
+    })
+  )
   orca.panels.handle('auth.info', wrap(async () => auth.info()))
   orca.panels.handle('auth.start', wrap(async (input: any) => auth.start({ clientId: input?.clientId, tenantId: input?.tenantId })))
   orca.panels.handle('auth.status', wrap(async () => auth.status()))
@@ -1096,6 +1119,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = {}): vo
       await orca.storage.delete(SNAPSHOT_KEY)
       detailsCache.clear()
       clearProfileCaches()
+      pendingFocusTaskId = null
       snapshot = null
       return load(false)
     })

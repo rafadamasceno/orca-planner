@@ -175,7 +175,8 @@ const ICONS = {
   check: () => svgIcon(['M20 6 9 17l-5-5'], 'dropdown-check', 13),
   note: () => svgIcon(['M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z', 'M14 2v6h6', 'M8 13h8', 'M8 17h5'], '', 12),
   checkSquare: () => svgIcon(['m9 11 3 3L22 4', 'M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11'], '', 12),
-  grip: () => svgIcon(['M9 5h.01', 'M9 12h.01', 'M9 19h.01', 'M15 5h.01', 'M15 12h.01', 'M15 19h.01'], '', 12)
+  grip: () => svgIcon(['M9 5h.01', 'M9 12h.01', 'M9 19h.01', 'M15 5h.01', 'M15 12h.01', 'M15 19h.01'], '', 12),
+  sidebar: () => svgIcon(['M3 5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z', 'M15 3v18'], '', 13)
 }
 
 function createAvatar(opts: { displayName: string; photoDataUrl?: string; isMe?: boolean; size?: 'sm' | 'default' | 'md' }): HTMLElement {
@@ -944,10 +945,31 @@ function mountBoard(): void {
   }
 
   function resetFilters(): void {
-    state.filters = { ...DEFAULT_FILTERS }
+    state.filters = { ...DEFAULT_FILTERS, planId: state.filters.planId }
     searchInput.value = ''
     persistPrefs()
     renderAll()
+  }
+
+  async function sendToSidebar(taskId: string, surface: 'board' | 'modal' = 'board'): Promise<void> {
+    try {
+      await orca.plugin.request('panel.focusTask', { taskId })
+      const notice: NoticeState = { tone: 'success', text: 'Card enviado para o painel lateral.' }
+      if (surface === 'modal') {
+        state.modalNotice = notice
+        renderOverlay()
+      } else {
+        showBoardNotice(notice, 2500)
+      }
+    } catch (e: any) {
+      const notice: NoticeState = { tone: 'danger', text: e?.message ?? 'Não foi possível enviar o card para o painel lateral.' }
+      if (surface === 'modal') {
+        state.modalNotice = notice
+        renderOverlay()
+      } else {
+        showBoardNotice(notice, 4000)
+      }
+    }
   }
 
   function openExternalUrl(url: string): void {
@@ -1135,8 +1157,9 @@ function mountBoard(): void {
     const completed = task.percentComplete >= 100
     const selected = state.selectedTaskId === task.id
     const draggable = canEdit() && !completed
-    const btn = el('button', {
-      type: 'button',
+    const btn = el('div', {
+      role: 'button',
+      tabindex: '0',
       className: completed ? 'card card-completed' : 'card',
       'aria-current': selected ? 'true' : 'false',
       'data-task-id': task.id,
@@ -1144,6 +1167,13 @@ function mountBoard(): void {
       draggable: draggable ? 'true' : undefined
     })
     btn.addEventListener('click', () => selectTask(task.id))
+    btn.addEventListener('keydown', (ev) => {
+      if (ev.target !== btn) return
+      if (ev.key === 'Enter' || ev.key === ' ') {
+        ev.preventDefault()
+        selectTask(task.id)
+      }
+    })
 
     if (draggable) {
       btn.addEventListener('dragstart', (ev) => {
@@ -1204,7 +1234,25 @@ function mountBoard(): void {
     const catChips = createCategoryChips(task, plan)
     if (catChips) btn.append(catChips)
 
-    btn.append(el('div', { className: 'card-title' }, task.title))
+    const sendSidebarBtn = el(
+      'button',
+      {
+        type: 'button',
+        className: 'card-sidebar-btn',
+        title: 'Enviar para o painel lateral',
+        'aria-label': 'Enviar para o painel lateral',
+        'data-action': 'send-to-sidebar'
+      },
+      ICONS.sidebar()
+    )
+    sendSidebarBtn.addEventListener('click', (ev) => {
+      ev.stopPropagation()
+      void sendToSidebar(task.id, 'board')
+    })
+    sendSidebarBtn.addEventListener('keydown', (ev) => {
+      ev.stopPropagation()
+    })
+    btn.append(el('div', { className: 'card-head' }, el('div', { className: 'card-title' }, task.title), sendSidebarBtn))
 
     const meta = el('div', { className: 'card-meta' })
     if (state.groupBy !== 'status' && task.percentComplete > 0 && task.percentComplete < 100) {
@@ -1709,6 +1757,19 @@ function mountBoard(): void {
     const openWebBtn = el('button', { type: 'button', className: 'btn btn-sm' }, ICONS.external(), 'Abrir no Planner')
     openWebBtn.addEventListener('click', () => openExternalUrl(planUrl(task.planId, snap.tenantId)))
 
+    const sendSidebarModalBtn = el(
+      'button',
+      {
+        type: 'button',
+        className: 'btn btn-ghost btn-icon',
+        title: 'Enviar para o painel lateral',
+        'aria-label': 'Enviar para o painel lateral',
+        'data-action': 'send-to-sidebar'
+      },
+      ICONS.sidebar()
+    )
+    sendSidebarModalBtn.addEventListener('click', () => void sendToSidebar(task.id, 'modal'))
+
     const closeBtn = el(
       'button',
       { type: 'button', className: 'btn btn-ghost btn-icon', title: 'Fechar (Esc)', 'aria-label': 'Fechar modal' },
@@ -1725,7 +1786,7 @@ function mountBoard(): void {
         ICONS.layers(),
         el('span', { className: 'modal-plan-name' }, plan ? `${plan.title}${plan.container === 'roster' ? ' (roster)' : ''}` : '(plano não listado)')
       ),
-      el('div', { className: 'drawer-actions' }, openWebBtn, refreshDetailBtn, closeBtn)
+      el('div', { className: 'drawer-actions' }, openWebBtn, sendSidebarModalBtn, refreshDetailBtn, closeBtn)
     )
 
     const body = el('div', { className: 'modal-body' })
@@ -2127,6 +2188,19 @@ function mountBoard(): void {
     )
     refreshDetailBtn.addEventListener('click', () => void loadTaskDetails(task.id, true))
 
+    const sendSidebarDrawerBtn = el(
+      'button',
+      {
+        type: 'button',
+        className: 'btn btn-ghost btn-icon',
+        title: 'Enviar para o painel lateral',
+        'aria-label': 'Enviar para o painel lateral',
+        'data-action': 'send-to-sidebar'
+      },
+      ICONS.sidebar()
+    )
+    sendSidebarDrawerBtn.addEventListener('click', () => void sendToSidebar(task.id, 'board'))
+
     const closeBtn = el(
       'button',
       { type: 'button', className: 'btn btn-ghost btn-icon', title: 'Fechar detalhes (Esc)', 'aria-label': 'Fechar detalhes' },
@@ -2138,7 +2212,7 @@ function mountBoard(): void {
       'div',
       { className: 'drawer-header' },
       el('div', { className: 'drawer-header-left' }, el('span', { className: 'drawer-header-title' }, 'Detalhes do card')),
-      el('div', { className: 'drawer-actions' }, refreshDetailBtn, closeBtn)
+      el('div', { className: 'drawer-actions' }, sendSidebarDrawerBtn, refreshDetailBtn, closeBtn)
     )
 
     const openWebBtn = el('button', { type: 'button', className: 'btn btn-sm' }, ICONS.external(), 'Abrir no Planner')

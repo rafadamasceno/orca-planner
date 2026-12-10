@@ -686,12 +686,51 @@ tr[tabindex]:focus-visible,
   opacity: 0.72;
 }
 
+.card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 6px;
+}
+
 .card-title {
+  flex: 1 1 auto;
+  min-width: 0;
   font-size: 13px;
   font-weight: 500;
   line-height: 1.35;
   color: var(--orca-card-foreground);
   word-break: break-word;
+}
+
+.card-sidebar-btn {
+  flex-shrink: 0;
+  width: 22px;
+  height: 22px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: calc(var(--orca-radius, 6px) - 2px);
+  background: transparent;
+  color: var(--orca-muted-foreground);
+  opacity: 0.45;
+  cursor: pointer;
+  transition: opacity 0.12s ease, background-color 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+}
+
+.card:hover .card-sidebar-btn,
+.card:focus-within .card-sidebar-btn,
+.card-sidebar-btn:hover,
+.card-sidebar-btn:focus-visible {
+  opacity: 1;
+}
+
+.card-sidebar-btn:hover {
+  background: var(--orca-muted);
+  border-color: var(--orca-border);
+  color: var(--orca-foreground);
 }
 
 .card-completed .card-title {

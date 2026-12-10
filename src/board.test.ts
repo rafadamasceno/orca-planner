@@ -325,6 +325,9 @@ test('agrupamento por Status sempre exibe Não iniciada, Em andamento e Concluí
 
 test('filtros combinam plano, bucket, prioridade, status, usuário individual, prazo, rótulo e busca sem acento', () => {
   assert.equal(hasActiveFilters(DEFAULT_FILTERS), false)
+  // Seleção de plano é contexto/navegação, não conta como filtro ativo em "Limpar filtros".
+  assert.equal(hasActiveFilters({ ...DEFAULT_FILTERS, planId: 'p1' }), false)
+  assert.equal(hasActiveFilters({ ...DEFAULT_FILTERS, planId: 'p1', priority: 'urgent' }), true)
   assert.equal(
     filterBoardTasks(SNAPSHOT, { ...DEFAULT_FILTERS, status: 'all' }, NOW).some((t) => t.id === 't6'),
     false

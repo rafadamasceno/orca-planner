@@ -148,7 +148,8 @@ test('conectado, mostra só os abertos agrupados por plano', async () => {
   const host = mockHost({
     requests: {
       'auth.info': () => ({ ...INFO, connected: true, clientId: 'c', tenantId: 'tid', scopes: 'Tasks.ReadWrite' }),
-      'planner.get': () => READY
+      'planner.get': () => READY,
+      'panel.consumeFocusTask': () => ({ taskId: null })
     }
   })
   const view = await mount(panel, { host })
@@ -298,7 +299,8 @@ test('busca e filtros (incluindo responsável) atualizam os cards visíveis e pe
   const host = mockHost({
     requests: {
       'auth.info': () => ({ ...INFO, connected: true, clientId: 'c', tenantId: 'tid', scopes: 'Tasks.ReadWrite' }),
-      'planner.get': () => READY
+      'planner.get': () => READY,
+      'panel.consumeFocusTask': () => ({ taskId: null })
     }
   })
   const view = await mount(panel, { host })
@@ -358,6 +360,7 @@ test('clique no card carrega detalhes sob demanda, abre Planner web e trata erro
     requests: {
       'auth.info': () => ({ ...INFO, connected: true, clientId: 'c', tenantId: 'tid', scopes: 'Tasks.ReadWrite' }),
       'planner.get': () => READY,
+      'panel.consumeFocusTask': () => ({ taskId: null }),
       'task.details': (input: any): TaskDetails => {
         detailsCalls.push(input)
         if (failOnce) {
@@ -443,6 +446,7 @@ test('TaskDetail edita status, bucket, prioridade, título, prazo, descrição e
     requests: {
       'auth.info': () => ({ ...INFO, connected: true, clientId: 'c', tenantId: 'tid', scopes: 'Tasks.ReadWrite' }),
       'planner.get': () => ({ ...READY, tasks: [taskState, ...READY.tasks.slice(1)] }),
+      'panel.consumeFocusTask': () => ({ taskId: null }),
       'task.details': () => detailsState,
       'task.update': ({ etag, patch }: { id: string; etag?: string; patch: TaskPatch }) => {
         taskUpdates.push(patch)
@@ -540,6 +544,7 @@ test('TaskDetail lista bucket vazio e Atualizar detalhes e buckets carrega bucke
       'auth.info': () => ({ ...INFO, connected: true, clientId: 'c', tenantId: 'tid', scopes: 'Tasks.ReadWrite' }),
       // Simula snapshot antigo em cache ainda sem buckets do plano p1 para validar hidratação automática ao abrir.
       'planner.get': () => ({ ...READY, buckets: READY.buckets?.filter((b) => b.planId !== 'p1') }),
+      'panel.consumeFocusTask': () => ({ taskId: null }),
       'task.details': (input: any) => {
         detailsCalls.push(input)
         return { taskId: input.id, description: '', checklist: [], fetchedAt: 1, etag: 'W/"d1"' }
@@ -591,6 +596,7 @@ test('conflito 409 atualiza rascunhos e sessão Tasks.Read exibe aviso e bloquei
     requests: {
       'auth.info': () => ({ ...INFO, connected: true, clientId: 'c', tenantId: 'tid', scopes: 'Tasks.ReadWrite' }),
       'planner.get': () => READY,
+      'panel.consumeFocusTask': () => ({ taskId: null }),
       'task.details': () => ({ taskId: 't1', description: '', checklist: [], fetchedAt: 1, etag: 'W/"d1"' }),
       'task.update': () => ({
         task: {
@@ -622,6 +628,7 @@ test('conflito 409 atualiza rascunhos e sessão Tasks.Read exibe aviso e bloquei
     requests: {
       'auth.info': () => ({ ...INFO, connected: true, clientId: 'c', tenantId: 'tid', scopes: 'Tasks.Read' }),
       'planner.get': () => READY,
+      'panel.consumeFocusTask': () => ({ taskId: null }),
       'task.details': () => ({ taskId: 't1', description: 'Texto', checklist: [], fetchedAt: 1, etag: 'W/"d1"' })
     }
   })
@@ -649,6 +656,7 @@ test('TaskDetail preserva rascunhos não salvos ao mudar selects e normaliza com
     requests: {
       'auth.info': () => ({ ...INFO, connected: true, clientId: 'c', tenantId: 'tid', scopes: 'Tasks.ReadWrite' }),
       'planner.get': () => ({ ...READY, tasks: [taskState, ...READY.tasks.slice(1)] }),
+      'panel.consumeFocusTask': () => ({ taskId: null }),
       'task.details': () => ({ taskId: 't1', description: '', checklist: [], fetchedAt: 1, etag: 'W/"d1"' }),
       'task.update': ({ etag, patch }: { id: string; etag?: string; patch: TaskPatch }) => {
         updates.push({ etag, patch })
@@ -688,6 +696,42 @@ test('TaskDetail preserva rascunhos não salvos ao mudar selects e normaliza com
     { etag: 'W/"t-3"', patch: { title: 'Rascunho pendente' } }
   ])
   assert.equal('dueDateTime' in updates[3].patch, false)
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.warnings, [])
+  assert.deepEqual(view.refusals, [])
+  await view.unmount()
+})
+
+test('planner.focusTask e panel.consumeFocusTask abrem TaskDetail diretamente no painel lateral', async () => {
+  let pending: string | null = 't3'
+  const host = mockHost({
+    requests: {
+      'auth.info': () => ({ ...INFO, connected: true, clientId: 'c', tenantId: 'tid', scopes: 'Tasks.ReadWrite' }),
+      'planner.get': () => READY,
+      'panel.consumeFocusTask': () => {
+        const out = pending
+        pending = null
+        return { taskId: out }
+      },
+      'task.details': (input: { id: string }) => ({
+        taskId: input.id,
+        description: `Detalhes de ${input.id}`,
+        checklist: [],
+        fetchedAt: 1,
+        etag: `W/"d-${input.id}"`
+      })
+    }
+  })
+
+  // Ao abrir o painel com card pendente em panel.consumeFocusTask, abre t3 diretamente.
+  const view = await mount(panel, { host })
+  assert.ok(view.find({ type: 'Heading', text: 'Revisão de capacidade' }))
+  assert.equal(view.find({ type: 'Textarea', label: 'Descrição' })?.props.value, 'Detalhes de t3')
+
+  // Evento ao vivo planner.focusTask alterna diretamente para t1.
+  await view.post('planner.focusTask', { taskId: 't1' })
+  assert.ok(view.find({ type: 'Heading', text: 'Renovar certificado' }))
+  assert.equal(view.find({ type: 'Textarea', label: 'Descrição' })?.props.value, 'Detalhes de t1')
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.warnings, [])
   assert.deepEqual(view.refusals, [])
