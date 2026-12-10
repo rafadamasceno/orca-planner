@@ -1930,7 +1930,6 @@ function mountBoard(): void {
       el(
         'div',
         { className: 'modal-grid' },
-        el('label', { className: 'field-group' }, el('span', { className: 'field-label' }, 'Bucket'), bucketSel),
         el('label', { className: 'field-group' }, el('span', { className: 'field-label' }, 'Status'), statusSel),
         el('label', { className: 'field-group' }, el('span', { className: 'field-label' }, 'Prioridade'), prioSel),
         el(
@@ -1944,7 +1943,8 @@ function mountBoard(): void {
           { className: 'field-group' },
           el('span', { className: 'field-label' }, 'Data de conclusão'),
           el('div', { className: 'date-field-row' }, dueInput, clearDueBtn)
-        )
+        ),
+        el('label', { className: 'field-group field-group-full' }, el('span', { className: 'field-label' }, 'Bucket'), bucketSel)
       )
     )
 

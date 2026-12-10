@@ -1,6 +1,6 @@
 {
   "name": "orca-planner",
-  "description": "Read-only Microsoft Planner sidebar plugin for Orca powered by Microsoft Graph and OAuth 2.0 PKCE.",
+  "description": "Microsoft Planner sidebar and fullscreen interactive dashboard plugin for Orca powered by Microsoft Graph (OAuth 2.0 PKCE + If-Match ETag concurrency).",
   "license": "MIT",
   "private": true,
   "type": "module",

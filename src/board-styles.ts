@@ -821,17 +821,24 @@ tr[tabindex]:focus-visible,
   flex: 1 1 auto;
   min-height: 0;
   overflow: auto;
-  padding: 14px 16px;
+  padding: 0 16px 14px;
 }
 
 .data-table {
   width: 100%;
+  margin-top: 14px;
   border-collapse: separate;
   border-spacing: 0;
   background: var(--orca-card);
   border: 1px solid var(--orca-border);
   border-radius: var(--orca-radius, 8px);
-  overflow: hidden;
+  overflow: clip;
+}
+
+.data-table thead {
+  position: sticky;
+  top: 0;
+  z-index: 2;
 }
 
 .data-table thead th {
@@ -1100,6 +1107,10 @@ tr[tabindex]:focus-visible,
   display: flex;
   flex-direction: column;
   gap: 4px;
+}
+
+.field-group-full {
+  grid-column: 1 / -1;
 }
 
 .field-label {

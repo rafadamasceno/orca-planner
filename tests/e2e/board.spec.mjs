@@ -59,6 +59,15 @@ test('2. Modo Lista preserva scrollTop sem pulo ao clicar em task no meio da tab
   })
   expect(scrollInfo.scrollTop).toBeGreaterThanOrEqual(300)
 
+  // Cabeçalho da tabela permanece fixo (position: sticky) no topo da .list-scroll durante o scroll
+  const thead = page.locator('table.data-table thead')
+  await expect(thead).toBeVisible()
+  const listBox = await listScroll.boundingBox()
+  const theadBox = await thead.boundingBox()
+  expect(listBox).not.toBeNull()
+  expect(theadBox).not.toBeNull()
+  expect(Math.abs(theadBox.y - listBox.y)).toBeLessThanOrEqual(2)
+
   // Clica em uma linha já visível no meio da viewport rolada (evita scrollIntoView artificial do Playwright)
   const visibleRowIdx = await listScroll.evaluate((el) => {
     const rect = el.getBoundingClientRect()
