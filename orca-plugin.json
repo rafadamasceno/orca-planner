@@ -14,25 +14,37 @@
   "icon": "images/icon.png",
   "cover": {
     "path": "images/cover.png",
-    "alt": "Orca Planner sidebar plugin preview showing Microsoft Planner tasks grouped by plan with delegated OAuth 2.0 PKCE architecture."
+    "alt": "Orca Planner sidebar panel and fullscreen dashboard via Microsoft Graph with delegated Tasks.ReadWrite, User.ReadBasic.All, PKCE, and ETag."
   },
   "screenshots": [
     {
+      "path": "images/screenshot-dashboard-dark.png",
+      "alt": "Fullscreen Planner dashboard in dark theme grouped by assignee, with profile photos, real initials, Você badge, colored labels, and drag-and-drop.",
+      "caption": "Fullscreen Planner dashboard grouped by assignee (dark theme)",
+      "theme": "dark"
+    },
+    {
+      "path": "images/screenshot-dashboard-light.png",
+      "alt": "Fullscreen Planner dashboard in light theme grouped by bucket, showing empty buckets, colored labels, checklist progress, and drag-and-drop.",
+      "caption": "Fullscreen Planner dashboard grouped by bucket (light theme)",
+      "theme": "light"
+    },
+    {
       "path": "images/screenshot-board-dark.png",
-      "alt": "My Tasks sidebar panel in dark theme showing group and roster Planner plans with buckets, priorities, and due dates.",
-      "caption": "My Tasks grouped by plan (group & roster)",
+      "alt": "My Tasks sidebar panel in dark theme with group and roster plans, live search, filters, checklist progress, and inline ETag editing.",
+      "caption": "Sidebar panel with filters and inline ETag editing (dark theme)",
       "theme": "dark"
     },
     {
       "path": "images/screenshot-board-light.png",
-      "alt": "My Tasks sidebar panel in light theme showing group and roster Planner plans with buckets, priorities, and due dates.",
-      "caption": "My Tasks grouped by plan (light theme)",
+      "alt": "My Tasks sidebar panel in light theme with group and roster plans, live search, filters, checklist progress, and inline ETag editing.",
+      "caption": "Sidebar panel with filters and inline ETag editing (light theme)",
       "theme": "light"
     },
     {
       "path": "images/screenshot-connect-dark.png",
-      "alt": "Connect to Planner setup screen in dark theme showing local loopback redirect URI and Keychain token storage notice.",
-      "caption": "Delegated Entra sign-in with PKCE and local loopback",
+      "alt": "Connect to Planner screen in dark theme showing Tasks.ReadWrite and User.ReadBasic.All scopes, loopback redirect URI, and Keychain notice.",
+      "caption": "Least-privilege Entra sign-in (PKCE, Keychain, If-Match ETag)",
       "theme": "dark"
     }
   ],
